@@ -5,15 +5,20 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreCreditCardAdjustmentRequest;
 use App\Http\Requests\StoreCreditCardPaymentRequest;
+use App\Http\Requests\StoreCreditCardTransactionRequest;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountAdjustment;
+use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\PaymentObligation;
 use App\Services\CreditCardCycleService;
 use App\Services\CreditCardPaymentService;
 use App\Services\FinancialAccountAdjustmentService;
+use App\Services\PaymentPostingService;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
@@ -23,6 +28,7 @@ class CreditCardController extends Controller
         private CreditCardCycleService $cycles,
         private CreditCardPaymentService $payments,
         private FinancialAccountAdjustmentService $adjustments,
+        private PaymentPostingService $postingService,
     ) {}
 
     public function index(Request $request)
@@ -38,6 +44,7 @@ class CreditCardController extends Controller
         $cards = FinancialAccount::query()
             ->with([
                 'institution', 'userAccount', 'ownerBranch', 'accessibleBranches',
+                'defaultDebitAccount',
                 'creditCardStatements.allocations.payment',
             ])
             ->where('kind', 'credit_card')
@@ -93,6 +100,7 @@ class CreditCardController extends Controller
         $asOf = Carbon::parse($filters['as_of'] ?? today()->toDateString())->startOfDay();
         $financialAccount->load([
             'institution', 'userAccount', 'ownerBranch', 'accessibleBranches',
+            'defaultDebitAccount',
             'creditCardStatements.allocations.payment',
         ]);
 
@@ -169,6 +177,69 @@ class CreditCardController extends Controller
         $result = $this->payments->pay($financialAccount, $request->validated(), $request->user()->id);
 
         return response()->json($result, 201);
+    }
+
+    public function storeTransaction(StoreCreditCardTransactionRequest $request, FinancialAccount $financialAccount)
+    {
+        abort_unless($financialAccount->kind === 'credit_card', 404, 'The selected financial account is not a credit card.');
+
+        $payment = DB::transaction(function () use ($request, $financialAccount) {
+            $card = FinancialAccount::query()->with('defaultDebitAccount')->lockForUpdate()->findOrFail($financialAccount->id);
+            $data = $request->validated();
+            $amount = bcadd((string) $data['amount'], '0', 4);
+
+            if (! $card->defaultDebitAccount?->is_active || ! $card->defaultDebitAccount?->is_postable) {
+                throw ValidationException::withMessages([
+                    'credit_card' => 'The credit card must have an active, postable dedicated debit ledger.',
+                ]);
+            }
+
+            $method = PaymentMethod::query()
+                ->where('type', 'credit_card')
+                ->where('is_active', true)
+                ->orderBy('id')
+                ->first();
+            if (! $method) {
+                throw ValidationException::withMessages([
+                    'credit_card' => 'Configure one active credit-card payment method before posting transactions.',
+                ]);
+            }
+
+            if (bccomp((string) $card->available_balance, $amount, 4) === -1) {
+                throw ValidationException::withMessages([
+                    'amount' => "The transaction exceeds the card's available credit of {$card->currency} {$card->available_balance}.",
+                ]);
+            }
+
+            $payment = Payment::create([
+                'number' => 'PAY-'.Str::upper((string) Str::ulid()),
+                'branch_id' => null,
+                'type' => 'chart_account',
+                'direction' => 'outflow',
+                'offset_account_id' => $card->default_debit_account_id,
+                'payment_date' => $data['payment_date'],
+                'currency' => $card->currency,
+                'amount' => $amount,
+                'idempotency_key' => $data['idempotency_key'] ?? null,
+                'memo' => $data['memo'] ?? null,
+                'created_by' => $request->user()->id,
+            ]);
+            $payment->lines()->create([
+                'financial_account_id' => $card->id,
+                'payment_method_id' => $method->id,
+                'amount' => $amount,
+                'installment_count' => $data['installment_count'] ?? 1,
+                'reference' => $data['reference'] ?? null,
+            ]);
+
+            return $this->postingService->post(
+                $payment,
+                $request->user()->id,
+                $data['due_date'] ?? null,
+            );
+        });
+
+        return response()->json($payment, 201);
     }
 
     public function adjustments(Request $request, FinancialAccount $financialAccount)
@@ -308,6 +379,7 @@ class CreditCardController extends Controller
             'institution' => $card->institution,
             'owner_branch' => $card->ownerBranch,
             'accessible_branches' => $card->accessibleBranches,
+            'default_debit_account' => $card->defaultDebitAccount,
             'is_company_wide' => $card->is_company_wide,
             'masked_account_number' => $card->masked_account_number,
             'currency' => $card->currency,

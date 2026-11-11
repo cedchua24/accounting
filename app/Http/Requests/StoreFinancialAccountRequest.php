@@ -3,6 +3,7 @@
 namespace App\Http\Requests;
 
 use App\Models\FinancialAccountApplication;
+use App\Models\FinancialAccountType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -23,7 +24,13 @@ class StoreFinancialAccountRequest extends FormRequest
      */
     public function rules(): array
     {
-        $id = $this->route('financial_account')?->id;
+        $allowedApplicationIds = FinancialAccountType::query()
+            ->where('code', $this->input('kind'))
+            ->first()?->allowedApplications()
+            ->where('is_active', true)
+            ->where('is_selectable', true)
+            ->pluck('financial_account_application_types.id')
+            ->all() ?? [];
 
         return [
             'owner_branch_id' => ['nullable', Rule::exists('branches', 'id')->where('is_active', true)],
@@ -31,8 +38,16 @@ class StoreFinancialAccountRequest extends FormRequest
             'branch_ids' => ['sometimes', 'array', 'distinct'],
             'branch_ids.*' => ['required', Rule::exists('branches', 'id')->where('is_active', true)],
             'financial_institution_id' => [Rule::requiredIf($this->kind !== 'cash'), 'nullable', 'exists:financial_institutions,id'],
-            'chart_account_id' => ['required', 'exists:chart_accounts,id', Rule::unique('financial_accounts')->ignore($id)],
-            'kind' => ['required', Rule::in(['cash', 'bank_account', 'e_wallet', 'checking_account', 'credit_card'])],
+            'chart_account_id' => [
+                'sometimes',
+                'integer',
+                'exists:chart_accounts,id',
+                Rule::unique('financial_accounts', 'chart_account_id'),
+            ],
+            'kind' => [
+                'required',
+                Rule::exists('financial_account_types', 'code')->where('is_active', true),
+            ],
             'name' => ['required', 'string', 'max:255'],
             'account_number' => [Rule::requiredIf($this->kind !== 'cash'), 'nullable', 'string', 'max:100'],
             'account_holder' => ['nullable', 'integer', Rule::exists('user_accounts', 'id')->where('is_active', true)],
@@ -49,7 +64,7 @@ class StoreFinancialAccountRequest extends FormRequest
             'application_ids.*' => [
                 'required',
                 'integer',
-                Rule::exists('financial_account_application_types', 'id')->where('is_active', true),
+                Rule::in($allowedApplicationIds),
             ],
         ];
     }
@@ -66,6 +81,22 @@ class StoreFinancialAccountRequest extends FormRequest
             }
             if ($this->owner_branch_id && ! $this->boolean('is_company_wide') && ! $branchIds->contains((int) $this->owner_branch_id)) {
                 $validator->errors()->add('owner_branch_id', 'The managing branch must also have access to the account.');
+            }
+
+            if ($this->filled('chart_account_id')) {
+                $ledger = \App\Models\ChartAccount::find($this->integer('chart_account_id'));
+                $expectedType = $this->kind === 'credit_card' ? 'liability' : 'asset';
+                $isFreshTemporaryLedger = $ledger
+                    && str_starts_with($ledger->code, 'FA-')
+                    && $ledger->type === $expectedType
+                    && ! $ledger->financialAccount()->exists()
+                    && ! \App\Models\JournalLine::where('chart_account_id', $ledger->id)->exists();
+                if (! $isFreshTemporaryLedger) {
+                    $validator->errors()->add(
+                        'chart_account_id',
+                        'Only a fresh unassigned temporary FA-* ledger may be linked during creation.'
+                    );
+                }
             }
 
             if (! $this->filled('account_number')) {

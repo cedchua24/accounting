@@ -9,12 +9,19 @@ use App\Models\FinancialAccount;
 use App\Models\JournalEntry;
 use App\Models\JournalLine;
 use App\Models\PaymentMethod;
+use App\Services\FinancialAccountLedgerService;
+use App\Services\FinancialTransactionTypeResolver;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
 
 class FinancialAccountController extends Controller
 {
+    public function __construct(
+        private FinancialAccountLedgerService $ledgers,
+        private FinancialTransactionTypeResolver $transactionTypes,
+    ) {}
+
     public function index(Request $request)
     {
         $filters = $request->validate([
@@ -31,7 +38,7 @@ class FinancialAccountController extends Controller
             ? PaymentMethod::find($filters['payment_method_id'])
             : null;
 
-        $accounts = FinancialAccount::with('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'applications')
+        $accounts = FinancialAccount::with('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'defaultDebitAccount', 'applications')
             ->when($request->branch_id, fn ($query, $branch) => $query->availableToBranch((int) $branch))
             ->when($request->kind, fn ($query, $kind) => $query->where('kind', $kind))
             ->when($filters['account_holder'] ?? null, fn ($query, $holderId) => $query->where('account_holder', $holderId))
@@ -76,7 +83,16 @@ class FinancialAccountController extends Controller
             $applicationIds = $data['application_ids'] ?? null;
             $branchIds = $data['branch_ids'] ?? [];
             unset($data['application_ids'], $data['branch_ids']);
+            if ($data['kind'] === 'credit_card') {
+                $data['usable_for_receipts'] = false;
+                $data['usable_for_payments'] = false;
+            }
+            if (! isset($data['chart_account_id'])) {
+                $data['chart_account_id'] = $this->ledgers->createTemporary($data)->id;
+            }
             $account = FinancialAccount::create($data);
+            $this->ledgers->synchronize($account);
+            $this->ledgers->synchronizeDefaultDebitAccount($account->fresh());
             $this->syncApplications($account, $applicationIds);
             $account->accessibleBranches()->sync($account->is_company_wide ? [] : $branchIds);
 
@@ -84,7 +100,7 @@ class FinancialAccountController extends Controller
         });
 
         return response()->json($this->accountData(
-            $account->load('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'applications')
+            $account->load('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'defaultDebitAccount', 'applications')
         ), 201);
     }
 
@@ -94,7 +110,7 @@ class FinancialAccountController extends Controller
     public function show(FinancialAccount $financialAccount)
     {
         return $this->accountData(
-            $financialAccount->load('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'applications')
+            $financialAccount->load('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'defaultDebitAccount', 'applications')
         );
     }
 
@@ -143,18 +159,40 @@ class FinancialAccountController extends Controller
             'credit' => ['nullable', 'numeric', 'min:0'],
             'status' => ['nullable', Rule::in(['posted', 'voided'])],
             'event' => ['nullable', Rule::in(['DEBIT', 'CREDIT', 'debit', 'credit'])],
+            'direction' => ['nullable', 'string', Rule::in([
+                'IN_BOUND', 'OUT_BOUND', 'in_bound', 'out_bound', 'inbound', 'outbound',
+                'LIABILITY_INCREASE', 'LIABILITY_DECREASE', 'liability_increase', 'liability_decrease',
+            ])],
+            'confirmed' => ['nullable', 'boolean'],
+            'transaction_type' => [
+                'nullable',
+                'string',
+                Rule::exists('transaction_types', 'code')->where('is_active', true),
+            ],
+            'transaction_type_id' => [
+                'nullable',
+                'integer',
+                Rule::exists('transaction_types', 'id')->where('is_active', true),
+            ],
             'sort' => ['nullable', Rule::in(['latest', 'oldest'])],
         ]);
         $dateFrom = $filters['date_from'] ?? $filters['from'] ?? null;
         $dateTo = $filters['date_to'] ?? $filters['to'] ?? null;
         $event = isset($filters['event']) ? strtoupper($filters['event']) : null;
+        $direction = match (strtolower($filters['direction'] ?? '')) {
+            'inbound', 'in_bound', 'liability_increase' => 'IN_BOUND',
+            'outbound', 'out_bound', 'liability_decrease' => 'OUT_BOUND',
+            default => null,
+        };
+        $confirmed = array_key_exists('confirmed', $filters) ? $request->boolean('confirmed') : null;
         $sortDirection = ($filters['sort'] ?? 'latest') === 'oldest' ? 'asc' : 'desc';
         $financialAccount->load('chartAccount');
+        $normalCredit = in_array($financialAccount->chartAccount->type, ['liability', 'equity', 'revenue'], true);
 
         $movementQuery = JournalLine::query()
             ->where('chart_account_id', $financialAccount->chart_account_id)
             ->with([
-                'branch', 'entry.payment.branch', 'entry.payment.counterparty',
+                'branch', 'transactionType', 'entry.payment.branch', 'entry.payment.counterparty',
                 'entry.payment.purchaseOrder', 'entry.payment.salesInvoice', 'entry.payment.expense',
                 'entry.payment.lines.paymentMethod', 'entry.payment.lines.confirmedBy', 'entry.payment.allocations.obligation',
                 'entry.loanPayment.loan', 'entry.loanPayment.paymentMethod',
@@ -171,6 +209,19 @@ class FinancialAccountController extends Controller
             ->when(array_key_exists('credit', $filters), fn ($query) => $query->where('credit', $filters['credit']))
             ->when($event === 'DEBIT', fn ($query) => $query->where('debit', '>', 0))
             ->when($event === 'CREDIT', fn ($query) => $query->where('credit', '>', 0))
+            ->when($direction === 'IN_BOUND', fn ($query) => $query->where($normalCredit ? 'credit' : 'debit', '>', 0))
+            ->when($direction === 'OUT_BOUND', fn ($query) => $query->where($normalCredit ? 'debit' : 'credit', '>', 0))
+            ->when($confirmed !== null, fn ($query) => $query->whereHas(
+                'entry.payment.lines',
+                fn ($lines) => $lines
+                    ->where('financial_account_id', $financialAccount->id)
+                    ->when($confirmed, fn ($confirmedLines) => $confirmedLines->whereNotNull('confirmed_at'))
+                    ->when(! $confirmed, fn ($unconfirmedLines) => $unconfirmedLines->whereNull('confirmed_at'))
+            ))
+            ->when($filters['transaction_type'] ?? null, fn ($query, $code) => $query
+                ->whereHas('transactionType', fn ($type) => $type->where('code', $code)))
+            ->when($filters['transaction_type_id'] ?? null, fn ($query, $typeId) => $query
+                ->where('transaction_type_id', $typeId))
             ->when($filters['status'] ?? null, fn ($query, $status) => $query->whereHas('entry', fn ($entry) => $entry
                 ->where(fn ($source) => $source
                     ->whereHas('payment', fn ($payment) => $payment->where('status', $status))
@@ -199,12 +250,13 @@ class FinancialAccountController extends Controller
             $effect = $normalCredit
                 ? bcsub((string) $line->credit, (string) $line->debit, 4)
                 : bcsub((string) $line->debit, (string) $line->credit, 4);
-            $movementType = $this->movementType($line, $financialAccount);
+            $movementType = $line->transactionType?->code ?? $this->transactionTypes->code($line);
 
             return [
                 'id' => $line->id,
                 'entry_date' => $line->entry->entry_date->toDateString(),
                 'movement_type' => $movementType,
+                'transaction_type' => $line->transactionType,
                 'event' => bccomp((string) $line->debit, '0.0000', 4) === 1 ? 'DEBIT' : 'CREDIT',
                 'direction' => $normalCredit
                     ? (bccomp($effect, '0.0000', 4) >= 0 ? 'LIABILITY_INCREASE' : 'LIABILITY_DECREASE')
@@ -246,7 +298,14 @@ class FinancialAccountController extends Controller
             $hasBranchIds = array_key_exists('branch_ids', $data);
             $branchIds = $data['branch_ids'] ?? [];
             unset($data['application_ids'], $data['branch_ids']);
+            $resultingKind = $data['kind'] ?? $financialAccount->kind;
+            if ($resultingKind === 'credit_card') {
+                $data['usable_for_receipts'] = false;
+                $data['usable_for_payments'] = false;
+            }
             $financialAccount->update($data);
+            $this->ledgers->synchronize($financialAccount->fresh());
+            $this->ledgers->synchronizeDefaultDebitAccount($financialAccount->fresh());
             if ($financialAccount->is_company_wide) {
                 $financialAccount->accessibleBranches()->sync([]);
             } elseif ($hasBranchIds) {
@@ -258,7 +317,7 @@ class FinancialAccountController extends Controller
         });
 
         return $this->accountData(
-            $financialAccount->fresh(['ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'applications'])
+            $financialAccount->fresh(['ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'defaultDebitAccount', 'applications'])
         );
     }
 
@@ -297,57 +356,9 @@ class FinancialAccountController extends Controller
     {
         return [
             ...$account->toArray(),
+            'branch' => $account->ownerBranch,
             'branch_ids' => $account->accessibleBranches->modelKeys(),
         ];
-    }
-
-    private function movementType(JournalLine $line, FinancialAccount $account): string
-    {
-        $entry = $line->entry;
-        if (in_array($entry->kind, ['account_transfer', 'account_transfer_reversal'], true)) {
-            $transfer = $entry->financialAccountTransfer;
-            $type = (int) $transfer?->source_financial_account_id === (int) $account->id
-                ? 'ACCOUNT_TRANSFER_SEND'
-                : 'ACCOUNT_TRANSFER_RECEIVE';
-
-            return $entry->kind === 'account_transfer_reversal' ? 'REVERSAL_'.$type : $type;
-        }
-        if (in_array($entry->kind, ['account_balance_adjustment', 'account_balance_adjustment_reversal'], true)) {
-            $type = $entry->financialAccountAdjustment?->payment_obligation_id
-                ? 'CREDIT_CARD_SOA_ADJUSTMENT'
-                : 'BALANCE_ADJUSTMENT';
-
-            return $entry->kind === 'account_balance_adjustment_reversal' ? 'REVERSAL_'.$type : $type;
-        }
-        if (in_array($entry->kind, ['customer_refund', 'customer_refund_reversal'], true)) {
-            return $entry->kind === 'customer_refund_reversal'
-                ? 'REVERSAL_CUSTOMER_REFUND'
-                : 'CUSTOMER_REFUND';
-        }
-        if (in_array($entry->kind, ['end_of_day_settlement', 'end_of_day_reversal'], true)) {
-            return $entry->kind === 'end_of_day_reversal'
-                ? 'REVERSAL_COLLECTION_TRANSFER'
-                : 'COLLECTION_TRANSFER';
-        }
-        if ($entry->payment) {
-            $type = match ($entry->payment->type) {
-                'customer' => 'CUSTOMER_PAYMENT',
-                'purchase_order' => 'PURCHASE_ORDER_PAYMENT',
-                'expense' => 'EXPENSE_PAYMENT',
-                default => $entry->payment->allocations->contains(fn ($allocation) => $allocation->obligation?->type === 'credit_card_statement')
-                    ? 'CREDIT_CARD_PAYMENT'
-                    : 'DIRECT_PAYMENT',
-            };
-
-            return $entry->kind === 'reversal' ? 'REVERSAL_'.$type : $type;
-        }
-        if ($entry->loanPayment) {
-            return $entry->loanPayment->loan?->direction === 'lent'
-                ? 'LOAN_COLLECTION'
-                : 'LOAN_PAYMENT';
-        }
-
-        return 'OTHER';
     }
 
     private function transactionDetails(JournalLine $line, FinancialAccount $account): array

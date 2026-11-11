@@ -14,27 +14,33 @@ class StoreCustomerRefundRequest extends FormRequest
 
     public function rules(): array
     {
+        $fromCustomerOrder = $this->filled('transaction_id');
+
         return [
-            'original_payment_id' => ['required', 'exists:payments,id'],
+            'branch_id' => [Rule::requiredIf($fromCustomerOrder), 'integer', 'min:1', 'exists:branches,id'],
+            'transaction_id' => ['nullable', 'integer', 'min:1'],
+            'original_payment_id' => [Rule::requiredIf(! $fromCustomerOrder), 'nullable', 'exists:payments,id'],
             'financial_account_id' => [
-                'required',
+                Rule::requiredIf(! $fromCustomerOrder),
+                'nullable',
                 Rule::exists('financial_accounts', 'id')->where(fn ($query) => $query
                     ->where('is_active', true)
                     ->where('usable_for_payments', true)
                     ->whereIn('kind', ['cash', 'bank_account', 'checking_account', 'e_wallet'])),
             ],
             'payment_method_id' => [
-                'required',
+                Rule::requiredIf(! $fromCustomerOrder),
+                'nullable',
                 Rule::exists('payment_methods', 'id')->where(fn ($query) => $query
                     ->where('is_active', true)
                     ->where('creates_obligation', false)
                     ->whereIn('type', ['cash', 'bank_transfer', 'e_wallet'])),
             ],
-            'refund_date' => ['required', 'date'],
-            'currency' => ['required', 'string', 'size:3'],
-            'amount' => ['required', 'numeric', 'gt:0'],
+            'refund_date' => [Rule::requiredIf(! $fromCustomerOrder), 'nullable', 'date'],
+            'currency' => [Rule::requiredIf(! $fromCustomerOrder), 'nullable', 'string', 'size:3'],
+            'amount' => [Rule::requiredIf(! $fromCustomerOrder), 'nullable', 'numeric', 'gt:0'],
             'reference' => ['nullable', 'string', 'max:100'],
-            'reason' => ['required', 'string', 'max:1000'],
+            'reason' => [Rule::requiredIf(! $fromCustomerOrder), 'nullable', 'string', 'max:1000'],
             'idempotency_key' => ['nullable', 'uuid'],
             'post' => ['sometimes', 'boolean'],
         ];

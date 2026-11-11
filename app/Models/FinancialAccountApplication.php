@@ -16,7 +16,15 @@ class FinancialAccountApplication extends Model
 
     public const PURCHASE_ORDER_PAYMENT = 'purchase_order_payment';
 
+    public const LOAN_COLLECTION = 'loan_collection';
+
+    public const DIRECT_RECEIPT = 'direct_receipt';
+
     public const EXPENSE_PAYMENT = 'expense_payment';
+
+    public const LOAN_PAYMENT = 'loan_payment';
+
+    public const CUSTOMER_REFUND = 'customer_refund';
 
     public const INTERBRANCH_SETTLEMENT = 'interbranch_settlement';
 
@@ -40,12 +48,7 @@ class FinancialAccountApplication extends Model
             self::CUSTOMER_RECEIPT,
             self::PURCHASE_ORDER_PAYMENT,
             self::EXPENSE_PAYMENT,
-            self::INTERBRANCH_SETTLEMENT,
-            self::END_OF_DAY_SETTLEMENT,
-            self::ACCOUNT_TRANSFER,
-            self::BALANCE_ADJUSTMENT,
-            self::OBLIGATION_PAYMENT,
-            self::DIRECT_PAYMENT,
+            self::CUSTOMER_REFUND,
         ];
     }
 
@@ -75,8 +78,12 @@ class FinancialAccountApplication extends Model
 
         return [
             'customer_receipts' => self::CUSTOMER_RECEIPT,
+            'loan_collections' => self::LOAN_COLLECTION,
+            'direct_receipts' => self::DIRECT_RECEIPT,
             'purchase_order_payments' => self::PURCHASE_ORDER_PAYMENT,
             'expense_payments' => self::EXPENSE_PAYMENT,
+            'loan_payments' => self::LOAN_PAYMENT,
+            'customer_refunds' => self::CUSTOMER_REFUND,
             'interbranch_settlements' => self::INTERBRANCH_SETTLEMENT,
             'end_of_day_settlements' => self::END_OF_DAY_SETTLEMENT,
             'account_transfers' => self::ACCOUNT_TRANSFER,

@@ -96,11 +96,15 @@ List filters are available as `/api/users?role=accountant&active=1&search=maria`
 - `GET /api/user-accounts/{id}` - fetch one user account with its linked login user, financial accounts, loans, `financial_accounts_count`, and `loans_count`.
 - `PATCH /api/user-accounts/{id}` - partially update only the submitted fields. `PUT` uses the same endpoint and validation behavior.
 - `DELETE /api/user-accounts/{id}` - delete an unlinked user account. The API returns `409 Conflict` instead of deleting a holder referenced by a financial account or loan; set `is_active=false` when the record must be retained for history.
-- `/api/financial-accounts?branch_id=1&kind=credit_card&payment_method_id=2&receipts=1&payments=1` - shared and branch-owned cash, bank, e-wallet, checking, and credit-card accounts. `payment_method_id` optionally limits results to accounts compatible with that active payment method. Every item includes the stored snapshot fields `current_balance`, `available_balance`, and `balance_updated_at`. Credit cards also include `credit_limit`, plus the compatibility aliases `outstanding_balance` and `available_credit`.
+- `/api/financial-accounts?branch_id=1&kind=credit_card&payment_method_id=2&receipts=1&payments=1` - shared and branch-owned cash, bank, e-wallet, checking, and credit-card accounts. `payment_method_id` optionally limits results to accounts compatible with that active payment method. Every item includes the stored snapshot fields `current_balance`, `available_balance`, and `balance_updated_at`. Credit cards also include `credit_limit`, plus the compatibility aliases `outstanding_balance` and `available_credit`. Every financial account owns exactly one dedicated chart account; the database enforces this one-to-one mapping.
+- `GET /api/financial-accounts/{id}` - fetch one financial account. The response includes `branch` as the managing/owner branch object, retains `owner_branch`, and includes `accessible_branches` plus `branch_ids` for branch access.
+- `GET /api/financial-account-types` - non-paginated master list for the Account type dropdown. Each row includes a user-facing description, `accounting_type` (`asset` or `liability`), normal balance, required setup fields, credit-limit support, incoming/outgoing cash support, `allowed_applications`, display order, active state, and `financial_accounts_count`. Cash, bank, and e-wallet accounts allow online-order receipts, purchase orders, expenses, and refunds. Checking/cheque accounts allow purchase orders and expenses. Credit cards allow purchase orders and expenses but have both cash-direction flags disabled because they are liabilities rather than stored money. Optional filters are `active`, `accounting_type`, and `direction=incoming|outgoing`.
 - `/api/financial-accounts?legacy_source=baker.payment_type_po&legacy_id=71` - translate a legacy payment-account ID to its fresh central ID
 - `/api/financial-accounts?application_id=3&active=1` - accounts explicitly allowed for the selected application type. The legacy `application=expense_payment` filter remains accepted for compatibility.
-- `/api/financial-account-application-types` - active workflow definitions for financial-account setup. Use `?active=0` to inspect internal inactive definitions such as legacy `unclassified` records.
-- `PATCH /api/financial-accounts/{id}` - edit any subset of an account's initialization details: `name`, `account_number`, `account_holder`, `description`, `kind`, `financial_institution_id`, `chart_account_id`, `currency`, `credit_limit`, statement/due days, buffer days, receipt/payment usage, active status, `application_ids`, ownership, and branch access. `account_holder` is a `user_accounts.id` foreign key; responses include the related `user_account` object and its `name`. Account numbers are encrypted and only the masked last four digits are returned.
+- `GET /api/financial-account-application-types` - the four active, user-selectable workflows for financial-account setup: online order payments, purchase order payments, expense payments, and customer refunds. Filter by the selected account type with `?account_type=cash|bank_account|e_wallet|checking_account|credit_card`. The API returns only combinations supported by that account type. Internal accounting definitions are retained only for historical integrity, marked inactive and non-selectable, and never returned by the default setup API.
+- `GET /api/financial-account-application-types?grouped=1` - returns the selectable workflows as `{incoming, outgoing, bidirectional, all}`. Optional direction filters remain available.
+- `POST /api/financial-accounts` - normally create a financial account without `chart_account_id`; the backend atomically creates its dedicated ledger using code `FINACC-000001` style names and clear labels such as `Bank Account — BDO Payroll •••• 1234` or `Credit Card Payable — Corporate Visa •••• 5678`. Cash, bank, checking, and e-wallet ledgers are Assets; credit-card ledgers are Liabilities. For compatibility with the current frontend, creation may submit a fresh, unassigned, unused `FA-*` temporary ledger of the correct type; the backend immediately normalizes and locks it. Arbitrary existing ledgers are rejected.
+- `PATCH /api/financial-accounts/{id}` - edit any subset of an account's initialization details: `name`, `account_number`, `account_holder`, `description`, `kind`, `financial_institution_id`, `currency`, `credit_limit`, statement/due days, buffer days, receipt/payment usage, active status, `application_ids`, ownership, and branch access. The linked ledger ID is locked; its name, type, group, and active state synchronize automatically. `account_holder` is a `user_accounts.id` foreign key; responses include the related `user_account` object and its `name`. Account numbers are encrypted and only the masked last four digits are returned.
 - `/api/payment-methods?active=1&type=bank_transfer&creates_obligation=0` - paginated cash, transfer, cheque, card, and e-wallet methods, with optional active, type, and obligation filters
 - `/api/credit-cards?branch_id=1&financial_institution_id=2&active=1&as_of=YYYY-MM-DD` - all credit cards with optional branch, financial-institution, active-status, and as-of-date filters. The portfolio `summary` contains total credit limit, outstanding balance, available credit, and amount due (also grouped by currency); cards are sorted by closest due date.
 - `/api/credit-cards/{financial_account_id}?as_of=YYYY-MM-DD` - one credit card's complete details, including the `account_holder` user-account ID, related `user_account`, unpaid statements, statement history, and payments applied to each statement
@@ -109,7 +113,7 @@ List filters are available as `/api/users?role=accountant&active=1&search=maria`
 - `POST /api/credit-cards/{financial_account_id}/payments` - post a partial, exact, or overpayment from a cash, bank, checking, or e-wallet account; applies to a selected statement or automatically to the oldest unpaid statements
 - `/api/payment-obligations?type=credit_card_statement&status=open&due_before=YYYY-MM-DD`
 - `/api/loans?direction=lent&status=active&user_account_id=2&financial_institution_id=1&due_before=YYYY-MM-DD&as_of_date=YYYY-MM-DD` - borrowed and lent loans, including generated installments and overdue interest. Bank loans can be filtered by their independently selected user account and institution.
-- `/api/loans/list?direction=borrowed&status=active&search=BDO&per_page=15` - explicit alias for the same paginated loan transaction list. Each row includes `user_account` and `user_account_name` when applicable; `principal_amount`, `interest_amount`, `total_loan_amount`, and `balance_amount`; paid-interest fields `interest_expense_amount` and `overdue_interest_expense_amount`; `overpayment_amount`; and a `payment_entries` array. Each payment entry identifies its payment method, selected financial account, and financial institution/bank. The top-level `totals` object aggregates these amounts for the current page. Use each row's `id` with `GET /api/loans/{id}` to fetch full details.
+- `/api/loans/list?direction=borrowed&status=active&search=BDO&per_page=15` - explicit alias for the same paginated loan transaction list. Each row includes `user_account` and `user_account_name` when applicable; `principal_amount`, `interest_amount`, `total_loan_amount`, and `balance_amount`; paid-interest fields `interest_expense_amount` and `overdue_interest_expense_amount`; `overpayment_amount`; installment progress fields `paid_installment_count`, `partial_installment_count`, `remaining_installment_count`, `total_installment_count`, and `next_installment_number`; and a `payment_entries` array. Each payment entry identifies its payment method, selected financial account, and financial institution/bank. The top-level `totals` object aggregates the amounts and installment counts for the current page. Use each row's `id` with `GET /api/loans/{id}` to fetch full details.
 - `/api/loans/upcoming-dues` and `/api/loan-installments/upcoming-dues` - list unpaid loan installments due in a selected window, with earlier overdue installments included by default. Filters are `day_from`, `day_to`, `as_of_date`, `direction`, `counterparty_id`, `financial_institution_id`, `user_account_id`, `financial_account_id`, `include_overdue`, and `limit`. Each row contains `user_account_id`, the complete `user_account`, `user_account_name`, and `display_person` (the user-account name when applicable, otherwise the lender); the full installment/payment breakdown; `payment_entries`; and a nested `loan` object with the same holder fields, institution, financial account, original amounts, paid amounts, balances, interest settings, and payment count. Summary fields include `total_amount_due`, `overdue_count`, `overdue_amount`, `due_within_7_days_count`, and `due_within_7_days_amount`.
 - `/api/loans/creation-options?currency=PHP` - lender choices for the create-loan form: `External person / company`, `Bank`, and `Credit Card`. Bank reports `requires_financial_institution=true`, `requires_user_account=true`, and `requires_financial_account=false`; its `user_accounts` contains every active user account regardless of financial-account links.
 - `/api/loans/upcoming-dues?day_from=YYYY-MM-DD&day_to=YYYY-MM-DD&as_of_date=YYYY-MM-DD&direction=borrowed|lent&limit=20` - unpaid loan installments ordered by due date, including party, loan ID, inflow/outflow direction, accrued overdue interest, and amount due. The default window is today through the following 30 days.
@@ -126,7 +130,8 @@ List filters are available as `/api/users?role=accountant&active=1&search=maria`
 - `/api/account-transfers?date_from=YYYY-MM-DD&date_to=YYYY-MM-DD&status=draft|posted|void|voided&financial_account_id={id}` - paginated newest-first transfer list. Every filter is optional. The financial-account filter matches transfers where the selected bank/account is either the source or internal destination. `bank_id` is accepted as an alias for `financial_account_id`, while `from` and `to` remain aliases for the date parameters.
 - `/api/account-adjustments?financial_account_id=1&status=draft|posted|voided`
 - `/api/financial-accounts/{id}/balance?branch_id=1&as_of=YYYY-MM-DD`
-- `/api/financial-accounts/{id}/transactions?branch_id=1&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD&debit=100.00&credit=0&status=posted&event=DEBIT&sort=latest` - paginated account history; every filter is optional. `debit` and `credit` match exact amounts, `event` accepts `DEBIT` or `CREDIT`, and `sort` accepts `latest` (the default) or `oldest`. Results include payment details and customer order, purchase order, expense, transfer, refund, settlement, or adjustment source details.
+- `/api/transaction-types` - active transaction types for select controls, ordered for display.
+- `/api/financial-accounts/{id}/transactions?branch_id=1&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD&debit=100.00&credit=0&status=posted&event=DEBIT&transaction_type_id=6&direction=OUT_BOUND&confirmed=1&sort=latest` - paginated account history; every filter is optional. `debit` and `credit` match exact amounts, `event` accepts `DEBIT` or `CREDIT`, `direction` accepts `IN_BOUND` or `OUT_BOUND` (lowercase aliases are accepted), `confirmed` accepts `1` or `0` and applies to confirmable payment lines, and `sort` accepts `latest` (the default) or `oldest`. Filter with either an active `transaction_type_id` from `/api/transaction-types` or its code through `transaction_type=LOAN_PAYMENT`. Results include the normalized transaction type plus payment details and customer order, purchase order, expense, transfer, refund, settlement, or adjustment source details.
 - `/api/financial-accounts/{id}/movements?from=YYYY-MM-DD&to=YYYY-MM-DD&branch_id=1`
 - `/api/journal-entries?from=YYYY-MM-DD&to=YYYY-MM-DD`
 - `/api/integrations/customer-order?source=bakingstore-branch-1&external_order_id=123` - central payment summary for a branch shop order
@@ -179,7 +184,19 @@ Set `post: true` during creation or call `POST /api/payments/{id}/post`. Outflow
 
 A refund for returned merchandise is not the same as voiding an incorrect payment. A void removes a mistaken payment's accounting effect while leaving the original order total unchanged. A customer refund records a real return, reduces the effective sale total, and sends money out of a selected cash, bank, or e-wallet account.
 
-Create and post a partial or full refund against the exact original customer payment:
+For an online customer-order refund, the client only supplies the Accounting branch and the shop transaction ID. Accounting looks up the posted receipt, compares the net amount received with the customer order's current total in the shop database, returns the difference through the original payment account and method, and posts the refund immediately:
+
+```json
+POST /api/customer-refunds
+{
+  "branch_id": 2,
+  "transaction_id": 80423
+}
+```
+
+The transaction must belong to the selected branch, be an online customer order, have a posted Accounting receipt, and have a positive refundable difference. Repeating the request after the difference has already been refunded is rejected because there is no remaining difference.
+
+The detailed payload below remains supported for accounting-only adjustments and partial/full merchandise returns that are not derived automatically from a changed shop order total:
 
 ```json
 POST /api/customer-refunds
@@ -276,7 +293,27 @@ The importer is idempotent and reads only `chart_of_accounts`, `expenses_type_v2
 
 ## Credit-card workflow
 
-A company credit card is a liability account, not cash leaving the bank immediately. Configure its financial account with `kind: credit_card`, its liability `chart_account_id`, `credit_limit`, `statement_day`, `due_day`, and `usable_for_payments: true`. Use a payment method whose `type` is `credit_card`.
+A company credit card is a liability account, not cash leaving the bank immediately. Configure its financial account with `kind: credit_card`, `credit_limit`, `statement_day`, `due_day`, and `usable_for_payments: true`; the dedicated liability ledger is created automatically. Use a payment method whose `type` is `credit_card`.
+
+Insert a direct credit-card transaction with `POST /api/credit-cards/{creditCard}/transactions`. The transaction is posted immediately, creates a balanced journal, updates the card's outstanding and available balances, and adds one charge per installment to the appropriate statement cycle. `transaction_date` is accepted as an alias for `payment_date`.
+
+The transaction form does not require any supporting dropdown API beyond the credit-card list. Branch, payment method, debit ledger, and counterparty are not transaction inputs: direct card transactions are branchless, the API resolves the active credit-card method internally, and it posts the debit to the card's dedicated one-to-one `default_debit_account`.
+
+```json
+{
+  "payment_date": "2026-10-04",
+  "due_date": "2026-11-15",
+  "amount": 1200,
+  "installment_count": 2,
+  "reference": "MERCHANT-1001",
+  "memo": "Team travel",
+  "idempotency_key": "47d3aa60-6cad-4d12-a204-7166dc01492c"
+}
+```
+
+`due_date` is optional. When omitted, the backend calculates every installment due date from the card's statement and due-day configuration. When supplied, it becomes the first installment due date and later installments follow monthly. A supplied date cannot replace a different due date on an already-created shared statement cycle.
+
+The card must be active, have an active dedicated debit ledger, and have enough available credit. At least one active payment method with type `credit_card` must exist. Supplying `branch_id`, `offset_account_id`, `payment_method_id`, or `counterparty_id` is rejected so accounting configuration cannot be overridden per transaction.
 
 Paying a PO or expense with that account performs the first stage:
 

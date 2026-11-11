@@ -4,7 +4,7 @@ namespace App\Http\Requests;
 
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
-use App\Models\FinancialAccountApplicationType;
+use App\Models\FinancialAccountType;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -25,10 +25,20 @@ class UpdateFinancialAccountRequest extends FormRequest
         $requiresAccountNumber = $kind !== 'cash'
             && ($this->has('account_number') || ! $account->account_number);
         $isNewCreditCard = $kind === 'credit_card' && $account->kind !== 'credit_card';
-        $allowedApplicationIds = array_values(array_unique([
-            ...FinancialAccountApplicationType::where('is_active', true)->pluck('id')->all(),
-            ...$account->applications()->pluck('application_id')->all(),
-        ]));
+        $allowedApplicationIds = FinancialAccountType::query()
+            ->where('code', $kind)
+            ->first()?->allowedApplications()
+            ->where('is_active', true)
+            ->where('is_selectable', true)
+            ->pluck('financial_account_application_types.id')
+            ->all() ?? [];
+
+        if ($kind === $account->kind) {
+            $allowedApplicationIds = array_values(array_unique([
+                ...$allowedApplicationIds,
+                ...$account->applications()->pluck('application_id')->all(),
+            ]));
+        }
 
         return [
             'owner_branch_id' => ['sometimes', 'nullable', Rule::exists('branches', 'id')->where('is_active', true)],
@@ -40,13 +50,12 @@ class UpdateFinancialAccountRequest extends FormRequest
                 'nullable',
                 'exists:financial_institutions,id',
             ],
-            'chart_account_id' => [
+            'chart_account_id' => ['prohibited'],
+            'kind' => [
                 'sometimes',
                 'required',
-                'exists:chart_accounts,id',
-                Rule::unique('financial_accounts')->ignore($account),
+                Rule::exists('financial_account_types', 'code')->where('is_active', true),
             ],
-            'kind' => ['sometimes', 'required', Rule::in(['cash', 'bank_account', 'e_wallet', 'checking_account', 'credit_card'])],
             'name' => ['sometimes', 'required', 'string', 'max:255'],
             'account_number' => [
                 Rule::requiredIf($requiresAccountNumber),

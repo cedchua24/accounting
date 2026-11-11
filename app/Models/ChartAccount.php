@@ -49,4 +49,9 @@ class ChartAccount extends Model
     {
         return $this->hasMany(ExpenseItem::class);
     }
+
+    public function financialAccount()
+    {
+        return $this->hasOne(FinancialAccount::class);
+    }
 }

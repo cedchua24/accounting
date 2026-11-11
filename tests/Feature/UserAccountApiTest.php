@@ -2,7 +2,6 @@
 
 namespace Tests\Feature;
 
-use App\Models\ChartAccount;
 use App\Models\FinancialInstitution;
 use App\Models\User;
 use App\Models\UserAccount;
@@ -35,11 +34,9 @@ class UserAccountApiTest extends TestCase
             ->assertJsonPath('loans_count', 0)
             ->json();
 
-        $ledger = ChartAccount::create(['code' => '1025', 'name' => 'Holder Bank', 'type' => 'asset']);
         $account = $this->postJson('/api/financial-accounts', [
             'account_holder' => $holder['id'],
             'is_company_wide' => true,
-            'chart_account_id' => $ledger->id,
             'kind' => 'cash',
             'name' => 'Ced Cash',
             'currency' => 'PHP',
@@ -81,12 +78,10 @@ class UserAccountApiTest extends TestCase
         $holder = UserAccount::create([
             'code' => 'INACTIVE', 'type' => 'company', 'name' => 'Inactive Holder', 'is_active' => false,
         ]);
-        $ledger = ChartAccount::create(['code' => '1026', 'name' => 'Inactive Holder Cash', 'type' => 'asset']);
 
         $this->postJson('/api/financial-accounts', [
             'account_holder' => $holder->id,
             'is_company_wide' => true,
-            'chart_account_id' => $ledger->id,
             'kind' => 'cash',
             'name' => 'Invalid Cash',
             'currency' => 'PHP',

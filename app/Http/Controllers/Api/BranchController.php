@@ -5,12 +5,22 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreBranchRequest;
 use App\Models\Branch;
+use Illuminate\Http\Request;
 
 class BranchController extends Controller
 {
-    public function index()
+    public function index(Request $request)
     {
-        return Branch::with($this->relations())->orderBy('name')->paginate();
+        $filters = $this->filters($request);
+
+        return $this->query($filters)->with($this->relations())->orderBy('name')->paginate();
+    }
+
+    public function list(Request $request)
+    {
+        $filters = $this->filters($request);
+
+        return $this->query($filters)->with($this->relations())->orderBy('name')->get();
     }
 
     /**
@@ -52,5 +62,23 @@ class BranchController extends Controller
     private function relations(): array
     {
         return ['inventoryAccount', 'dueFromAccount', 'dueToAccount'];
+    }
+
+    private function filters(Request $request): array
+    {
+        return $request->validate([
+            'active' => ['nullable', 'boolean'],
+            'search' => ['nullable', 'string', 'max:255'],
+        ]);
+    }
+
+    private function query(array $filters)
+    {
+        return Branch::query()
+            ->when(array_key_exists('active', $filters), fn ($query) => $query->where('is_active', $filters['active']))
+            ->when($filters['search'] ?? null, fn ($query, $search) => $query->where(
+                fn ($match) => $match->where('code', 'like', "%{$search}%")
+                    ->orWhere('name', 'like', "%{$search}%")
+            ));
     }
 }

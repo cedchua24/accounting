@@ -11,6 +11,7 @@ use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\PurchaseOrder;
 use App\Models\SalesInvoice;
+use App\Models\TransactionType;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -72,6 +73,8 @@ class FinancialAccountTransactionHistoryTest extends TestCase
         $transactions = collect($response->json('data'))->keyBy('transaction.source_type');
 
         $this->assertSame('CO-1001', $transactions['customer_order']['transaction']['source_number']);
+        $this->assertSame('CUSTOMER_PAYMENT', $transactions['customer_order']['movement_type']);
+        $this->assertSame('Customer payment', $transactions['customer_order']['transaction_type']['name']);
         $this->assertSame('PAY-CO-1', $transactions['customer_order']['transaction']['payment']['number']);
         $this->assertSame('Customer One', $transactions['customer_order']['transaction']['counterparty']['name']);
         $this->assertTrue($transactions['customer_order']['transaction']['payment_line']['confirmed']);
@@ -96,6 +99,32 @@ class FinancialAccountTransactionHistoryTest extends TestCase
             ->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.transaction.transaction_status', 'voided');
         $this->getJson("/api/financial-accounts/{$account->id}/transactions?branch_id={$branch->id}&sort=oldest")
             ->assertOk()->assertJsonCount(3, 'data')->assertJsonPath('data.0.entry_date', '2026-10-10');
+        $this->getJson("/api/financial-accounts/{$account->id}/transactions?transaction_type=EXPENSE_PAYMENT")
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.movement_type', 'EXPENSE_PAYMENT')
+            ->assertJsonPath('summary.total_credit', '250.0000');
+        $expenseTypeId = TransactionType::where('code', 'EXPENSE_PAYMENT')->value('id');
+        $this->getJson("/api/financial-accounts/{$account->id}/transactions?transaction_type_id={$expenseTypeId}")
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.transaction_type.id', $expenseTypeId);
+        $this->getJson("/api/financial-accounts/{$account->id}/transactions?date_from=2026-10-12&date_to=2026-10-12&transaction_type_id={$expenseTypeId}&direction=OUT_BOUND&confirmed=1")
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.transaction.source_type', 'expense')
+            ->assertJsonPath('data.0.direction', 'OUT_BOUND')
+            ->assertJsonPath('data.0.transaction.payment_line.confirmed', true);
+        $this->getJson("/api/financial-accounts/{$account->id}/transactions?direction=inbound&confirmed=1")
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.transaction.source_type', 'customer_order');
+        $this->getJson("/api/financial-accounts/{$account->id}/transactions?direction=outbound&confirmed=0")
+            ->assertOk()->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.transaction.source_type', 'purchase_order');
+        $this->getJson("/api/financial-accounts/{$account->id}/transactions?transaction_type=NOT_A_TYPE")
+            ->assertUnprocessable();
+
+        $this->getJson('/api/transaction-types')
+            ->assertOk()
+            ->assertJsonFragment(['code' => 'LOAN_PAYMENT', 'name' => 'Loan payment'])
+            ->assertJsonFragment(['code' => 'BALANCE_ADJUSTMENT', 'name' => 'Balance adjustment']);
     }
 
     private function payment(

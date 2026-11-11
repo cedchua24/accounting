@@ -72,6 +72,10 @@ class LoanController extends Controller
                 (string) $loan->overdue_interest_expense_amount,
                 4
             );
+            $totals['paid_installment_count'] += $loan->paid_installment_count;
+            $totals['partial_installment_count'] += $loan->partial_installment_count;
+            $totals['remaining_installment_count'] += $loan->remaining_installment_count;
+            $totals['total_installment_count'] += $loan->total_installment_count;
             $totals['loan_count']++;
 
             return $totals;
@@ -82,6 +86,10 @@ class LoanController extends Controller
             'balance_amount' => '0.0000',
             'interest_expense_amount' => '0.0000',
             'overdue_interest_expense_amount' => '0.0000',
+            'paid_installment_count' => 0,
+            'partial_installment_count' => 0,
+            'remaining_installment_count' => 0,
+            'total_installment_count' => 0,
             'loan_count' => 0,
         ]);
 

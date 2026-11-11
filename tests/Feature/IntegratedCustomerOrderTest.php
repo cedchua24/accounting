@@ -35,7 +35,7 @@ class IntegratedCustomerOrderTest extends TestCase
         ]);
         $method = PaymentMethod::create(['code' => 'CASH', 'name' => 'Cash', 'type' => 'cash']);
 
-        $this->postJson('/api/integrations/customer-order/payments', [
+        $paymentResponse = $this->postJson('/api/integrations/customer-order/payments', [
             'source' => 'bakingstore-branch-1',
             'external_branch_id' => 2, 'branch_name' => 'Quezon City',
             'external_customer_id' => 15, 'customer_name' => 'Juan Customer',
@@ -90,6 +90,26 @@ class IntegratedCustomerOrderTest extends TestCase
                 ->assertJsonPath('data.0.total_amount', '400.0000')
                 ->assertJsonPath('data.0.total_account', '500.0000')
                 ->assertJsonPath('data.0.refund_amount', '100.0000');
+
+            $refund = $this->postJson('/api/customer-refunds', [
+                'branch_id' => $paymentResponse->json('invoice.branch_id'),
+                'transaction_id' => 900,
+            ])->assertCreated()
+                ->assertJsonPath('status', 'posted')
+                ->assertJsonPath('amount', '100.0000')
+                ->assertJsonPath('original_payment_id', $paymentResponse->json('data.0.id'));
+
+            $this->assertDatabaseHas('customer_refunds', [
+                'id' => $refund->json('id'),
+                'branch_id' => $paymentResponse->json('invoice.branch_id'),
+                'amount' => 100,
+                'status' => 'posted',
+            ]);
+            $this->postJson('/api/customer-refunds', [
+                'branch_id' => $paymentResponse->json('invoice.branch_id'),
+                'transaction_id' => 900,
+            ])->assertUnprocessable()
+                ->assertJsonValidationErrors('transaction_id');
         } finally {
             DB::purge('legacy_mysql');
         }

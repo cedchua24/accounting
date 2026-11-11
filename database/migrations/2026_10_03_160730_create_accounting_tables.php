@@ -134,7 +134,7 @@ return new class extends Migration
 
         Schema::create('payments', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('branch_id')->constrained()->restrictOnDelete();
+            $table->foreignId('branch_id')->nullable()->constrained()->restrictOnDelete();
             $table->string('number', 50)->unique();
             $table->enum('type', ['customer', 'purchase_order', 'expense', 'chart_account']);
             $table->enum('direction', ['inflow', 'outflow']);

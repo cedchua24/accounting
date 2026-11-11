@@ -12,7 +12,7 @@ class FinancialAccount extends Model
     use HasFactory;
 
     protected $fillable = [
-        'owner_branch_id', 'is_company_wide', 'financial_institution_id', 'chart_account_id', 'kind', 'name', 'account_number',
+        'owner_branch_id', 'is_company_wide', 'financial_institution_id', 'chart_account_id', 'default_debit_account_id', 'kind', 'name', 'account_number',
         'account_holder', 'description', 'currency', 'credit_limit', 'statement_day',
         'due_day', 'buffer_days', 'usable_for_receipts', 'usable_for_payments', 'is_active',
         'legacy_source', 'legacy_id',
@@ -49,6 +49,11 @@ class FinancialAccount extends Model
         return $this->belongsTo(FinancialInstitution::class, 'financial_institution_id');
     }
 
+    public function accountType()
+    {
+        return $this->belongsTo(FinancialAccountType::class, 'kind', 'code');
+    }
+
     public function ownerBranch()
     {
         return $this->belongsTo(Branch::class, 'owner_branch_id');
@@ -67,6 +72,11 @@ class FinancialAccount extends Model
     public function chartAccount()
     {
         return $this->belongsTo(ChartAccount::class);
+    }
+
+    public function defaultDebitAccount()
+    {
+        return $this->belongsTo(ChartAccount::class, 'default_debit_account_id');
     }
 
     public function applications()

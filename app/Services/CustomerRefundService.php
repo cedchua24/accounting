@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\CustomerRefund;
 use App\Models\FinancialAccount;
@@ -19,6 +20,13 @@ class CustomerRefundService
     public function create(array $data, ?int $userId): CustomerRefund
     {
         return DB::transaction(function () use ($data, $userId) {
+            if (isset($data['transaction_id'])) {
+                $data = $this->customerOrderRefundData(
+                    (int) $data['branch_id'],
+                    (int) $data['transaction_id'],
+                );
+            }
+
             if (! empty($data['idempotency_key'])) {
                 $existing = CustomerRefund::where('idempotency_key', $data['idempotency_key'])->first();
                 if ($existing) {
@@ -161,6 +169,83 @@ class CustomerRefundService
         if ($payment->type !== 'customer' || $payment->status !== 'posted' || ! $payment->sales_invoice_id) {
             throw ValidationException::withMessages(['original_payment_id' => 'Refunds require a posted customer payment.']);
         }
+    }
+
+    private function customerOrderRefundData(int $branchId, int $transactionId): array
+    {
+        $branch = Branch::findOrFail($branchId);
+        $invoice = SalesInvoice::query()
+            ->where('branch_id', $branch->id)
+            ->where('legacy_id', $transactionId)
+            ->where('legacy_source', 'like', '%.shop_order_transaction')
+            ->first();
+
+        if (! $invoice) {
+            throw ValidationException::withMessages([
+                'transaction_id' => 'The customer order was not found for the selected branch.',
+            ]);
+        }
+
+        $order = DB::connection('legacy_mysql')
+            ->table('shop_order_transaction as sot')
+            ->join('shop', 'shop.id', '=', 'sot.shop_id')
+            ->where('shop.shop_type_id', 3)
+            ->where('sot.id', $transactionId)
+            ->select('sot.shop_order_transaction_total_price as total_amount')
+            ->first();
+
+        if (! $order) {
+            throw ValidationException::withMessages([
+                'transaction_id' => 'The online customer order no longer exists in the shop system.',
+            ]);
+        }
+
+        $payments = $invoice->payments()
+            ->where('status', 'posted')
+            ->with(['lines.financialAccount', 'lines.paymentMethod', 'refunds'])
+            ->latest('payment_date')
+            ->latest('id')
+            ->get();
+        $received = $payments->reduce(
+            fn (string $total, Payment $payment) => bcadd($total, (string) $payment->amount, 4),
+            '0.0000',
+        );
+        $refunded = (string) $invoice->refunds()->where('status', 'posted')->sum('amount');
+        $netReceived = bcsub($received, $refunded, 4);
+        $amount = bcsub($netReceived, (string) $order->total_amount, 4);
+
+        if (bccomp($amount, '0', 4) !== 1) {
+            throw ValidationException::withMessages([
+                'transaction_id' => 'This customer order has no refundable payment difference.',
+            ]);
+        }
+
+        $payment = $payments->first(function (Payment $payment) use ($amount) {
+            $alreadyRefunded = $payment->refunds
+                ->where('status', 'posted')
+                ->sum(fn (CustomerRefund $refund) => (float) $refund->amount);
+
+            return bccomp(bcsub((string) $payment->amount, (string) $alreadyRefunded, 4), $amount, 4) >= 0;
+        });
+        $line = $payment?->lines->sortByDesc('amount')->first();
+
+        if (! $payment || ! $line) {
+            throw ValidationException::withMessages([
+                'transaction_id' => 'The refundable difference cannot be linked to one posted customer payment.',
+            ]);
+        }
+
+        return [
+            'original_payment_id' => $payment->id,
+            'financial_account_id' => $line->financial_account_id,
+            'payment_method_id' => $line->payment_method_id,
+            'refund_date' => now()->toDateString(),
+            'currency' => $payment->currency,
+            'amount' => $amount,
+            'reference' => 'ORDER-'.$transactionId,
+            'reason' => 'Customer order #'.$transactionId.' refund',
+            'post' => true,
+        ];
     }
 
     private function assertRefundAccount(FinancialAccount $account, PaymentMethod $method, CustomerRefund $refund): void

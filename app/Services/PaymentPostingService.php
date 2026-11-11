@@ -13,9 +13,9 @@ class PaymentPostingService
         private CustomerRefundService $customerRefunds,
     ) {}
 
-    public function post(Payment $payment, ?int $userId): Payment
+    public function post(Payment $payment, ?int $userId, ?string $creditCardDueDate = null): Payment
     {
-        return DB::transaction(function () use ($payment, $userId) {
+        return DB::transaction(function () use ($payment, $userId, $creditCardDueDate) {
             $payment = Payment::query()->lockForUpdate()->findOrFail($payment->id);
             if ($payment->status !== 'draft') {
                 throw ValidationException::withMessages(['status' => 'Only draft payments can be posted.']);
@@ -29,9 +29,9 @@ class PaymentPostingService
 
                 return ! $account->is_active
                     || $account->currency !== $payment->currency
-                    || ! $account->isAvailableToBranch((int) $payment->branch_id)
+                    || ($payment->branch_id !== null && ! $account->isAvailableToBranch((int) $payment->branch_id))
                     || ($payment->direction === 'inflow' && ! $account->usable_for_receipts)
-                    || ($payment->direction === 'outflow' && ! $account->usable_for_payments);
+                    || ($payment->direction === 'outflow' && $account->kind !== 'credit_card' && ! $account->usable_for_payments);
             });
             if (! $payment->offsetAccount->is_active || $invalidLine) {
                 throw ValidationException::withMessages(['account' => 'A payment line contains an inactive, incompatible, or unauthorized financial account.']);
@@ -70,7 +70,7 @@ class PaymentPostingService
             $entry->lines()->createMany($journalLines);
 
             $payment->update(['status' => 'posted', 'posted_by' => $userId, 'posted_at' => now()]);
-            $this->creditCardCycles->recordCharges($payment);
+            $this->creditCardCycles->recordCharges($payment, $creditCardDueDate);
             $this->refreshDocumentStatus($payment);
             $this->refreshObligationStatuses($payment);
 

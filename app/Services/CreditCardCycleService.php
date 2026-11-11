@@ -11,7 +11,7 @@ use Illuminate\Validation\ValidationException;
 
 class CreditCardCycleService
 {
-    public function recordCharges(Payment $payment): void
+    public function recordCharges(Payment $payment, ?string $firstDueDateOverride = null): void
     {
         if ($payment->direction !== 'outflow') {
             return;
@@ -32,11 +32,19 @@ class CreditCardCycleService
                     $firstStatementDate->copy()->addMonthsNoOverflow($number - 1),
                     $account->statement_day
                 );
-                $dueDate = $this->dueDateForStatement($statementDate, $account->due_day);
+                $dueDate = $firstDueDateOverride
+                    ? Carbon::parse($firstDueDateOverride)->startOfDay()->addMonthsNoOverflow($number - 1)
+                    : $this->dueDateForStatement($statementDate, $account->due_day);
                 $amount = $number === $installmentCount
                     ? bcsub((string) $line->amount, bcmul($regularAmount, (string) ($installmentCount - 1), 4), 4)
                     : $regularAmount;
-                $obligation = $this->statementObligation($account, $statementDate, $dueDate);
+                $obligation = $this->statementObligation(
+                    $account,
+                    $statementDate,
+                    $dueDate,
+                    $firstDueDateOverride !== null,
+                    $payment->branch_id,
+                );
 
                 ObligationCharge::firstOrCreate(
                     ['payment_line_id' => $line->id, 'installment_number' => $number],
@@ -90,25 +98,44 @@ class CreditCardCycleService
         return [$statementDate, $dueDate];
     }
 
-    private function statementObligation(FinancialAccount $account, Carbon $statementDate, Carbon $dueDate): PaymentObligation
+    private function statementObligation(
+        FinancialAccount $account,
+        Carbon $statementDate,
+        Carbon $dueDate,
+        bool $enforceDueDate = false,
+        ?int $branchId = null,
+    ): PaymentObligation
     {
-        return PaymentObligation::firstOrCreate(
-            [
-                'type' => 'credit_card_statement',
-                'financial_account_id' => $account->id,
-                'statement_date' => $statementDate->toDateString(),
-            ],
-            [
-                'number' => 'CCS-'.$account->id.'-'.$statementDate->format('Ymd'),
-                'branch_id' => $account->owner_branch_id,
-                'offset_account_id' => $account->chart_account_id,
-                'due_date' => $dueDate->toDateString(),
-                'currency' => $account->currency,
-                'principal_amount' => 0,
-                'status' => 'open',
-                'notes' => 'Automatically generated credit-card statement cycle.',
-            ]
-        );
+        $obligation = PaymentObligation::firstOrNew([
+            'type' => 'credit_card_statement',
+            'financial_account_id' => $account->id,
+            'statement_date' => $statementDate->toDateString(),
+        ]);
+
+        if ($obligation->exists) {
+            if ($enforceDueDate && ! $obligation->due_date->isSameDay($dueDate)) {
+                throw ValidationException::withMessages([
+                    'due_date' => "This statement cycle already has due date {$obligation->due_date->toDateString()}.",
+                ]);
+            }
+
+            return $obligation;
+        }
+
+        $obligation->fill([
+            'number' => 'CCS-'.$account->id.'-'.$statementDate->format('Ymd'),
+            'branch_id' => $branchId,
+            'offset_account_id' => $account->chart_account_id,
+            'due_date' => $dueDate->toDateString(),
+            'currency' => $account->currency,
+            'principal_amount' => 0,
+            'status' => 'open',
+            'notes' => $enforceDueDate
+                ? 'Credit-card statement cycle created with a supplied due date.'
+                : 'Automatically generated credit-card statement cycle.',
+        ])->save();
+
+        return $obligation;
     }
 
     private function dueDateForStatement(Carbon $statementDate, int $dueDay): Carbon

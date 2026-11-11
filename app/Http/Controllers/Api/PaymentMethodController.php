@@ -12,18 +12,16 @@ class PaymentMethodController extends Controller
 {
     public function index(Request $request)
     {
-        $filters = $request->validate([
-            'type' => ['nullable', Rule::in(['cash', 'bank_transfer', 'cheque', 'credit_card', 'e_wallet', 'other'])],
-            'active' => ['nullable', 'boolean'],
-            'creates_obligation' => ['nullable', 'boolean'],
-        ]);
+        $filters = $this->filters($request);
 
-        return PaymentMethod::query()
-            ->when($filters['type'] ?? null, fn ($query, $type) => $query->where('type', $type))
-            ->when(array_key_exists('active', $filters), fn ($query) => $query->where('is_active', $request->boolean('active')))
-            ->when(array_key_exists('creates_obligation', $filters), fn ($query) => $query->where('creates_obligation', $request->boolean('creates_obligation')))
-            ->orderBy('name')
-            ->paginate();
+        return $this->query($filters)->orderBy('name')->paginate();
+    }
+
+    public function list(Request $request)
+    {
+        $filters = $this->filters($request);
+
+        return $this->query($filters)->orderBy('name')->get();
     }
 
     /**
@@ -60,5 +58,27 @@ class PaymentMethodController extends Controller
         $paymentMethod->delete();
 
         return response()->noContent();
+    }
+
+    private function filters(Request $request): array
+    {
+        return $request->validate([
+            'type' => ['nullable', Rule::in(['cash', 'bank_transfer', 'cheque', 'credit_card', 'e_wallet', 'other'])],
+            'active' => ['nullable', 'boolean'],
+            'creates_obligation' => ['nullable', 'boolean'],
+            'search' => ['nullable', 'string', 'max:255'],
+        ]);
+    }
+
+    private function query(array $filters)
+    {
+        return PaymentMethod::query()
+            ->when($filters['type'] ?? null, fn ($query, $type) => $query->where('type', $type))
+            ->when(array_key_exists('active', $filters), fn ($query) => $query->where('is_active', $filters['active']))
+            ->when(array_key_exists('creates_obligation', $filters), fn ($query) => $query->where('creates_obligation', $filters['creates_obligation']))
+            ->when($filters['search'] ?? null, fn ($query, $search) => $query->where(
+                fn ($match) => $match->where('code', 'like', "%{$search}%")
+                    ->orWhere('name', 'like', "%{$search}%")
+            ));
     }
 }

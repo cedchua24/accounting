@@ -405,6 +405,9 @@ class LoanService
     {
         $loan = $this->present($loan, $asOf);
         $nextInstallment = $loan->installments->first(fn ($installment) => $installment->status !== 'paid');
+        $paidInstallmentCount = $loan->installments->where('status', 'paid')->count();
+        $partialInstallmentCount = $loan->installments->where('status', 'partial')->count();
+        $totalInstallmentCount = $loan->installments->count();
         $paid = max(0, $this->units($loan->total_amount) - $this->units($loan->scheduled_balance));
 
         $loan->setAttribute('party', $loan->borrower_name);
@@ -426,6 +429,11 @@ class LoanService
         );
         $loan->setAttribute('amount_paid', $this->money($paid));
         $loan->setAttribute('payment_count', $loan->payments->count());
+        $loan->setAttribute('paid_installment_count', $paidInstallmentCount);
+        $loan->setAttribute('partial_installment_count', $partialInstallmentCount);
+        $loan->setAttribute('remaining_installment_count', $totalInstallmentCount - $paidInstallmentCount);
+        $loan->setAttribute('total_installment_count', $totalInstallmentCount);
+        $loan->setAttribute('next_installment_number', $nextInstallment?->installment_number);
         $loan->setAttribute('overdue_installment_count', $loan->installments->where('status', 'overdue')->count());
         $loan->setAttribute('next_due_date', $nextInstallment?->due_date?->toDateString());
         $loan->setAttribute('next_due_amount', $nextInstallment?->total_due ?? '0.0000');
