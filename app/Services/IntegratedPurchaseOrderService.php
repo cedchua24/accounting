@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Branch;
 use App\Models\ChartAccount;
+use App\Models\Cheque;
 use App\Models\Counterparty;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
@@ -94,6 +95,24 @@ class IntegratedPurchaseOrderService
                 'reference' => $data['reference'] ?? null,
             ]);
             $this->posting->post($payment, $userId);
+            if ($method->type === 'cheque') {
+                Cheque::updateOrCreate(
+                    ['payment_id' => $payment->id],
+                    [
+                        'branch_id' => $branch->id,
+                        'cheque_number' => ($data['reference'] ?? null) ?: 'CHK-'.$payment->number,
+                        'financial_account_id' => $account->id,
+                        'counterparty_id' => $supplier->id,
+                        'issue_date' => $data['payment_date'],
+                        'due_date' => $data['cheque_due_date'],
+                        'currency' => $data['currency'],
+                        'amount' => $data['amount'],
+                        'status' => 'pending',
+                        'notes' => 'Automatically created from supplier payment '.$payment->number.'.',
+                        'created_by' => $userId,
+                    ]
+                );
+            }
 
             return $this->summary($purchaseOrder->fresh());
         });
@@ -127,12 +146,14 @@ class IntegratedPurchaseOrderService
         $branch = Branch::where('legacy_source', $legacySource)->where('legacy_id', $data['external_branch_id'])->first();
         if ($branch) {
             $branch->update(['name' => $data['branch_name'], 'is_active' => true]);
+
             return $branch;
         }
 
         $unmapped = Branch::where('name', $data['branch_name'])->whereNull('legacy_source')->first();
         if ($unmapped) {
             $unmapped->update(['legacy_source' => $legacySource, 'legacy_id' => $data['external_branch_id']]);
+
             return $unmapped;
         }
 
@@ -155,10 +176,11 @@ class IntegratedPurchaseOrderService
 
     private function assertPaymentSelection(FinancialAccount $account, PaymentMethod $method, Branch $branch, string $currency, int $installmentCount): void
     {
-        $applications = $account->applications->pluck('application');
-        if (! $account->is_active || ! $account->usable_for_payments || $account->currency !== $currency
+        if (! $account->is_active
+            || ! $account->canPayForApplication(FinancialAccountApplication::PURCHASE_ORDER_PAYMENT)
+            || $account->currency !== $currency
             || ! $account->isAvailableToBranch($branch->id)
-            || ($applications->isNotEmpty() && ! $applications->contains(FinancialAccountApplication::PURCHASE_ORDER_PAYMENT))) {
+        ) {
             throw ValidationException::withMessages(['financial_account_id' => 'This account cannot pay this purchase order.']);
         }
         $allowedKinds = match ($method->type) {
@@ -195,7 +217,7 @@ class IntegratedPurchaseOrderService
         return [
             'branch', 'supplier',
             'payments' => fn ($query) => $query
-                ->with('lines.financialAccount.institution', 'lines.paymentMethod', 'lines.obligationCharges.obligation')
+                ->with('lines.financialAccount.institution', 'lines.financialAccount.userAccount', 'lines.paymentMethod', 'lines.obligationCharges.obligation')
                 ->latest('payment_date')->latest('id'),
         ];
     }

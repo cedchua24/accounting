@@ -12,6 +12,7 @@ use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\PaymentObligation;
 use App\Services\CreditCardCycleService;
+use App\Services\CreditCardDepositBalanceService;
 use App\Services\CreditCardPaymentService;
 use App\Services\FinancialAccountAdjustmentService;
 use App\Services\PaymentPostingService;
@@ -26,6 +27,7 @@ class CreditCardController extends Controller
 {
     public function __construct(
         private CreditCardCycleService $cycles,
+        private CreditCardDepositBalanceService $depositBalances,
         private CreditCardPaymentService $payments,
         private FinancialAccountAdjustmentService $adjustments,
         private PaymentPostingService $postingService,
@@ -69,6 +71,8 @@ class CreditCardController extends Controller
                 'total_outstanding_balance' => $this->sum($currencyCards, 'outstanding_balance'),
                 'total_available_credit' => $this->sum($currencyCards, 'available_credit'),
                 'total_amount_due' => $this->sum($currencyCards, 'amount_due'),
+                'total_deposited_amount' => $this->sum($currencyCards, 'deposited_amount'),
+                'total_deposit_balance' => $this->sum($currencyCards, 'deposit_balance'),
             ])
             ->values();
         $singleCurrencyTotals = $totalsByCurrency->count() === 1 ? $totalsByCurrency->first() : null;
@@ -82,6 +86,8 @@ class CreditCardController extends Controller
                 'total_outstanding_balance' => $singleCurrencyTotals['total_outstanding_balance'] ?? null,
                 'total_available_credit' => $singleCurrencyTotals['total_available_credit'] ?? null,
                 'total_amount_due' => $singleCurrencyTotals['total_amount_due'] ?? null,
+                'total_deposited_amount' => $singleCurrencyTotals['total_deposited_amount'] ?? null,
+                'total_deposit_balance' => $singleCurrencyTotals['total_deposit_balance'] ?? null,
                 'nearest_payable_due_date' => $nearestPayable['nearest_payable_due_date'] ?? null,
                 'nearest_payable_amount' => $nearestPayable['nearest_payable_amount'] ?? '0.0000',
                 'by_currency' => $totalsByCurrency,
@@ -102,6 +108,8 @@ class CreditCardController extends Controller
             'institution', 'userAccount', 'ownerBranch', 'accessibleBranches',
             'defaultDebitAccount',
             'creditCardStatements.allocations.payment',
+            'creditCardStatements.linkedExpenses.expenseItem.category.expenseType',
+            'creditCardStatements.linkedExpenses.financialAccountAdjustment',
         ]);
 
         $details = $this->summary($financialAccount, $asOf);
@@ -177,6 +185,144 @@ class CreditCardController extends Controller
         $result = $this->payments->pay($financialAccount, $request->validated(), $request->user()->id);
 
         return response()->json($result, 201);
+    }
+
+    public function settleFromBalance(Request $request, FinancialAccount $financialAccount)
+    {
+        $data = $request->validate([
+            'payment_date' => ['required', 'date'],
+            'statement_id' => ['nullable', 'integer', 'exists:payment_obligations,id'],
+            'amount' => ['nullable', 'numeric', 'gt:0'],
+            'additional_expense_amount' => ['nullable', 'numeric', 'gt:0'],
+            'expense_item_id' => [
+                'nullable', 'required_with:additional_expense_amount', 'integer',
+                Rule::exists('expense_items', 'id')->where(fn ($query) => $query
+                    ->where('is_active', true)->where('is_hidden', false)),
+            ],
+            'expense_reason' => ['nullable', 'string', 'max:1000'],
+            'expense_reference' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        $result = $this->payments->settleFromBalance($financialAccount, $data, $request->user()->id);
+
+        return response()->json($result, 201);
+    }
+
+    public function deposit(Request $request)
+    {
+        $data = $request->validate([
+            'credit_card_id' => [
+                'required', 'integer',
+                Rule::exists('financial_accounts', 'id')->where(fn ($query) => $query
+                    ->where('kind', 'credit_card')->where('is_active', true)),
+            ],
+            'branch_id' => ['nullable', Rule::exists('branches', 'id')->where('is_active', true)],
+            'funding_account_id' => ['required', Rule::exists('financial_accounts', 'id')->where('is_active', true)],
+            'payment_method_id' => ['required', Rule::exists('payment_methods', 'id')->where('is_active', true)],
+            'payment_date' => ['required', 'date'],
+            'amount' => ['required', 'numeric', 'gt:0'],
+            'reference' => ['nullable', 'string', 'max:100'],
+            'memo' => ['nullable', 'string'],
+            'idempotency_key' => ['nullable', 'uuid', 'unique:payments,idempotency_key'],
+        ]);
+        $creditCard = FinancialAccount::findOrFail($data['credit_card_id']);
+        unset($data['credit_card_id']);
+
+        // A deposit remains unconsumed card balance until the user explicitly
+        // applies it to a statement through settle-from-balance.
+        $result = $this->payments->deposit($creditCard, $data, $request->user()->id);
+
+        return response()->json($result, 201);
+    }
+
+    public function paidTransactions(Request $request)
+    {
+        $filters = $request->validate([
+            'credit_card_id' => ['nullable', 'integer', 'exists:financial_accounts,id'],
+            'account_holder_id' => ['nullable', 'integer', 'exists:user_accounts,id'],
+            'financial_institution_id' => ['nullable', 'integer', 'exists:financial_institutions,id'],
+            'date_from' => ['nullable', 'date'],
+            'date_to' => ['nullable', 'date', 'after_or_equal:date_from'],
+            'status' => ['nullable', Rule::in(['posted', 'voided'])],
+            'search' => ['nullable', 'string', 'max:100'],
+            'per_page' => ['nullable', 'integer', 'between:1,100'],
+        ]);
+
+        $query = Payment::query()
+            ->where('type', 'chart_account')
+            ->where('direction', 'outflow')
+            ->whereIn('status', ['posted', 'voided'])
+            ->whereHas('offsetAccount.financialAccount', fn ($account) => $account
+                ->where('kind', 'credit_card')
+                ->when($filters['credit_card_id'] ?? null, fn ($card, $id) => $card->whereKey($id))
+                ->when($filters['account_holder_id'] ?? null, fn ($card, $id) => $card->where('account_holder', $id))
+                ->when($filters['financial_institution_id'] ?? null, fn ($card, $id) => $card->where('financial_institution_id', $id)))
+            ->when($filters['date_from'] ?? null, fn ($payment, $date) => $payment->whereDate('payment_date', '>=', $date))
+            ->when($filters['date_to'] ?? null, fn ($payment, $date) => $payment->whereDate('payment_date', '<=', $date))
+            ->when($filters['status'] ?? null, fn ($payment, $status) => $payment->where('status', $status))
+            ->when(trim((string) ($filters['search'] ?? '')), function ($payment, string $search) {
+                $term = '%'.$search.'%';
+                $payment->where(fn ($match) => $match
+                    ->where('number', 'like', $term)
+                    ->orWhere('memo', 'like', $term)
+                    ->orWhereHas('lines', fn ($line) => $line
+                        ->where('reference', 'like', $term)
+                        ->orWhereHas('financialAccount', fn ($account) => $account->where('name', 'like', $term)))
+                    ->orWhereHas('offsetAccount.financialAccount', fn ($card) => $card
+                        ->where('name', 'like', $term)
+                        ->orWhereHas('institution', fn ($institution) => $institution->where('name', 'like', $term))
+                        ->orWhereHas('userAccount', fn ($holder) => $holder->where('name', 'like', $term))));
+            });
+
+        $summaryQuery = clone $query;
+        $postedSummaryQuery = (clone $summaryQuery)->where('status', 'posted');
+        $totalsByCurrency = (clone $postedSummaryQuery)->reorder()
+            ->selectRaw('currency, COUNT(*) as transaction_count, SUM(amount) as total_paid')
+            ->groupBy('currency')->orderBy('currency')->get()->map(fn ($row) => [
+                'currency' => $row->currency,
+                'transaction_count' => (int) $row->transaction_count,
+                'total_paid' => number_format((float) $row->total_paid, 4, '.', ''),
+            ])->values();
+        $transactions = $query->with([
+            'branch', 'lines.financialAccount.institution', 'lines.paymentMethod',
+            'offsetAccount.financialAccount.institution', 'offsetAccount.financialAccount.userAccount',
+            'allocations.obligation.linkedExpenses.expenseItem.category',
+        ])->latest('payment_date')->latest('id')->paginate($filters['per_page'] ?? 20);
+        $cards = FinancialAccount::query()->with('institution', 'userAccount')
+            ->where('kind', 'credit_card')->where('is_active', true)->orderBy('name')->get();
+
+        return response()->json([
+            ...$transactions->toArray(),
+            'summary' => [
+                'transaction_count' => (clone $summaryQuery)->count(),
+                'posted_count' => (clone $summaryQuery)->where('status', 'posted')->count(),
+                'voided_count' => (clone $summaryQuery)->where('status', 'voided')->count(),
+                'total_paid' => number_format((float) (clone $postedSummaryQuery)->sum('amount'), 4, '.', ''),
+                'totals_by_currency' => $totalsByCurrency,
+            ],
+            'filters' => [
+                'credit_cards' => $cards,
+                'account_holders' => $cards->pluck('userAccount')->filter()->unique('id')->sortBy('name')->values(),
+                'institutions' => $cards->pluck('institution')->filter()->unique('id')->sortBy('name')->values(),
+            ],
+        ]);
+    }
+
+    public function voidPayment(Request $request, Payment $payment)
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'max:255']]);
+        $payment->loadMissing('offsetAccount.financialAccount');
+        $creditCard = $payment->offsetAccount?->financialAccount;
+
+        abort_unless(
+            $payment->type === 'chart_account'
+            && $payment->direction === 'outflow'
+            && $creditCard?->kind === 'credit_card',
+            404,
+            'The selected credit-card payment was not found.'
+        );
+
+        return $this->postingService->void($payment, $data['reason'], $request->user()->id);
     }
 
     public function storeTransaction(StoreCreditCardTransactionRequest $request, FinancialAccount $financialAccount)
@@ -329,6 +475,7 @@ class CreditCardController extends Controller
             'statement' => $adjustment->paymentObligation,
             'adjustment_account' => $adjustment->adjustmentAccount,
             'journal_transactions' => $adjustment->journalEntries,
+            'expense' => $adjustment->linkedExpense,
             'audit' => [
                 'created_by' => $adjustment->createdBy,
                 'created_at' => $adjustment->created_at,
@@ -346,6 +493,7 @@ class CreditCardController extends Controller
         return [
             'financialAccount.institution', 'financialAccount.chartAccount',
             'adjustmentAccount', 'paymentObligation', 'journalEntries.lines.chartAccount',
+            'linkedExpense.expenseItem.category.expenseType',
             'createdBy', 'postedBy', 'voidedBy',
         ];
     }
@@ -367,7 +515,13 @@ class CreditCardController extends Controller
             fn (string $total, array $statement) => bcadd($total, $statement['balance_due'], 4),
             '0.0000'
         );
-        $outstandingBalance = $card->current_balance;
+        $depositSummary = $this->depositBalances->summary($card);
+        $depositedAmount = $depositSummary['deposited_amount'];
+        $depositBalance = $depositSummary['deposit_balance'];
+        $ledgerBalance = bcadd((string) $card->current_balance, '0', 4);
+        $grossCardBalance = bcadd($ledgerBalance, $depositBalance, 4);
+        $outstandingBalance = bccomp($grossCardBalance, $amountDue, 4) === -1 ? $amountDue : $grossCardBalance;
+        $outstandingBalance = bccomp($outstandingBalance, '0.0000', 4) === 1 ? $outstandingBalance : '0.0000';
         $availableCredit = $card->available_balance;
         $daysUntilDue = $nearestDueDate ? $asOf->diffInDays($nearestDueDate, false) : null;
 
@@ -386,6 +540,8 @@ class CreditCardController extends Controller
             'credit_limit' => $card->credit_limit,
             'outstanding_balance' => $outstandingBalance,
             'available_credit' => $availableCredit,
+            'deposited_amount' => $depositedAmount,
+            'deposit_balance' => $depositBalance,
             'amount_due' => $amountDue,
             'nearest_payable_due_date' => $nearestDueDate?->toDateString(),
             'nearest_payable_amount' => $nearestPayableAmount,
@@ -437,6 +593,22 @@ class CreditCardController extends Controller
                     'payment_date' => $allocation->payment->payment_date?->toDateString(),
                     'status' => $allocation->payment->status,
                     'amount' => $allocation->amount,
+                ])
+                ->values(),
+            'linked_expenses' => $statement->linkedExpenses
+                ->map(fn ($expense) => [
+                    'id' => $expense->id,
+                    'number' => $expense->number,
+                    'amount' => $expense->amount,
+                    'currency' => $expense->currency,
+                    'expense_date' => $expense->expense_date?->toDateString(),
+                    'status' => $expense->status,
+                    'description' => $expense->description,
+                    'reference' => $expense->reference,
+                    'expense_item' => $expense->expenseItem,
+                    'expense_category' => $expense->expenseItem?->category,
+                    'expense_type' => $expense->expenseItem?->category?->expenseType,
+                    'adjustment_id' => $expense->financial_account_adjustment_id,
                 ])
                 ->values(),
         ];

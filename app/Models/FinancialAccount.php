@@ -31,6 +31,18 @@ class FinancialAccount extends Model
     protected static function booted(): void
     {
         static::saving(function (FinancialAccount $account) {
+            if ($account->isDirty(['name', 'financial_institution_id', 'kind'])) {
+                $institutionName = $account->financial_institution_id
+                    ? FinancialInstitution::query()->whereKey($account->financial_institution_id)->value('name')
+                    : null;
+
+                $account->name = static::normalizeAccountName(
+                    $account->name,
+                    $institutionName,
+                    $account->kind,
+                );
+            }
+
             if (! $account->exists || $account->isDirty(['kind', 'credit_limit', 'current_balance'])) {
                 $current = bcadd((string) ($account->current_balance ?? 0), '0', 4);
                 $account->current_balance = $current;
@@ -42,6 +54,33 @@ class FinancialAccount extends Model
                 }
             }
         });
+    }
+
+    public static function normalizeAccountName(?string $name, ?string $institutionName, ?string $kind = null): string
+    {
+        $normalized = trim((string) $name);
+        $institution = trim((string) $institutionName);
+
+        if ($institution !== '') {
+            $prefix = '/^\s*'.preg_quote($institution, '/').'\s*(?:[-\x{2013}\x{2014}:|\x{00B7}]\s*|\s+)/iu';
+
+            do {
+                $previous = $normalized;
+                $normalized = strcasecmp($normalized, $institution) === 0
+                    ? ''
+                    : trim((string) preg_replace($prefix, '', $normalized, 1));
+                $normalized = trim((string) preg_replace('/^[\s\-\x{2013}\x{2014}:|\x{00B7}]+/u', '', $normalized));
+            } while ($normalized !== '' && $normalized !== $previous);
+        }
+
+        return $normalized !== '' ? $normalized : match ($kind) {
+            'cash' => 'Cash Account',
+            'bank_account' => 'Bank Account',
+            'checking_account' => 'Checking Account',
+            'credit_card' => 'Credit Card',
+            'e_wallet' => 'E-Wallet',
+            default => 'Financial Account',
+        };
     }
 
     public function institution()
@@ -91,6 +130,11 @@ class FinancialAccount extends Model
             ->orderBy('due_date');
     }
 
+    public function cheques()
+    {
+        return $this->hasMany(Cheque::class);
+    }
+
     public function scopeAvailableToBranch($query, int $branchId)
     {
         return $query->where(fn ($scope) => $scope
@@ -101,6 +145,24 @@ class FinancialAccount extends Model
     public function isAvailableToBranch(int $branchId): bool
     {
         return $this->is_company_wide || $this->accessibleBranches()->whereKey($branchId)->exists();
+    }
+
+    public function canPayForApplication(string $application): bool
+    {
+        $applications = $this->relationLoaded('applications')
+            ? $this->applications
+            : $this->applications()->get();
+        $isAssigned = $applications->pluck('application')->contains($application);
+
+        // Credit cards are liabilities, not cash accounts. Their outgoing use is
+        // controlled by an explicit workflow assignment instead of the legacy
+        // usable_for_payments cash-direction flag.
+        if ($this->kind === 'credit_card') {
+            return $isAssigned;
+        }
+
+        return $this->usable_for_payments
+            && ($applications->isEmpty() || $isAssigned);
     }
 
     protected function accountNumber(): Attribute

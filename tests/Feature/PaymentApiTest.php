@@ -7,6 +7,7 @@ use App\Models\ChartAccount;
 use App\Models\Counterparty;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
+use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\PaymentObligation;
 use App\Models\SalesInvoice;
@@ -58,7 +59,8 @@ class PaymentApiTest extends TestCase
         $this->assertDatabaseHas('journal_entries', ['payment_id' => $paymentId, 'kind' => 'payment']);
         $this->assertDatabaseHas('sales_invoices', ['id' => $invoice->id, 'status' => 'paid']);
         $otherBranch = $this->branch('B2');
-        $this->getJson('/api/payments')->assertOk()->assertJsonPath('data.0.branch_id', $branch->id);
+        $this->getJson('/api/payments?day_from=2026-10-04&day_to=2026-10-04')
+            ->assertOk()->assertJsonPath('data.0.branch_id', $branch->id);
         $this->getJson("/api/financial-accounts?branch_id={$otherBranch->id}")
             ->assertOk()->assertJsonPath('data.0.id', $account->id);
     }
@@ -154,6 +156,136 @@ class PaymentApiTest extends TestCase
         $this->postJson('/api/payments', $payload + ['branch_id' => $branchThree->id])
             ->assertUnprocessable()->assertJsonValidationErrors('lines.0.financial_account_id');
         $this->postJson('/api/payments', $payload + ['branch_id' => $branchTwo->id])->assertCreated();
+    }
+
+    public function test_outgoing_payment_list_includes_credit_card_and_cheque_methods_with_live_summary(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$account, $offset, $bankMethod, $branch] = $this->accounts('expense');
+        $cardMethod = PaymentMethod::create([
+            'code' => 'CARD-LIST', 'name' => 'Credit Card', 'type' => 'credit_card', 'creates_obligation' => true,
+        ]);
+        $chequeMethod = PaymentMethod::create([
+            'code' => 'CHEQUE-LIST', 'name' => 'Cheque', 'type' => 'cheque',
+        ]);
+
+        foreach ([[$cardMethod, 'posted', 500], [$chequeMethod, 'draft', 200]] as [$method, $status, $amount]) {
+            $payment = Payment::create([
+                'number' => 'PAY-'.$method->code,
+                'branch_id' => $branch->id,
+                'type' => 'chart_account',
+                'direction' => 'outflow',
+                'offset_account_id' => $offset->id,
+                'payment_date' => '2026-11-12',
+                'currency' => 'PHP',
+                'amount' => $amount,
+                'status' => $status,
+            ]);
+            $payment->lines()->create([
+                'financial_account_id' => $account->id,
+                'payment_method_id' => $method->id,
+                'amount' => $amount,
+            ]);
+        }
+
+        $statement = PaymentObligation::create([
+            'number' => 'CARD-STATEMENT-LIST',
+            'type' => 'credit_card_statement',
+            'due_date' => '2026-12-01',
+            'currency' => 'PHP',
+            'principal_amount' => 300,
+        ]);
+        $settlement = Payment::create([
+            'number' => 'PAY-CARD-SETTLEMENT',
+            'branch_id' => $branch->id,
+            'type' => 'chart_account',
+            'direction' => 'outflow',
+            'offset_account_id' => $offset->id,
+            'payment_date' => '2026-11-12',
+            'currency' => 'PHP',
+            'amount' => 300,
+            'status' => 'posted',
+        ]);
+        $settlement->lines()->create([
+            'financial_account_id' => $account->id,
+            'payment_method_id' => $bankMethod->id,
+            'amount' => 300,
+        ]);
+        $settlement->allocations()->create([
+            'payment_obligation_id' => $statement->id,
+            'amount' => 300,
+        ]);
+
+        $inflow = Payment::create([
+            'number' => 'PAY-INFLOW',
+            'branch_id' => $branch->id,
+            'type' => 'customer',
+            'direction' => 'inflow',
+            'offset_account_id' => $offset->id,
+            'payment_date' => '2026-11-12',
+            'currency' => 'PHP',
+            'amount' => 100,
+            'status' => 'posted',
+        ]);
+        $inflow->lines()->create([
+            'financial_account_id' => $account->id,
+            'payment_method_id' => $bankMethod->id,
+            'amount' => 100,
+        ]);
+
+        $this->getJson('/api/payments?direction=outflow&active=1&per_page=100&day_from=2026-11-12&day_to=2026-11-12')
+            ->assertOk()
+            ->assertJsonCount(3, 'data')
+            ->assertJsonPath('summary.total_volume', '1000.0000')
+            ->assertJsonPath('summary.transaction_count', 3)
+            ->assertJsonPath('summary.needs_review_count', 1)
+            ->assertJsonPath('summary.posted_count', 2)
+            ->assertJsonPath('summary.card_charge_volume', '500.0000')
+            ->assertJsonPath('summary.card_settlement_volume', '300.0000')
+            ->assertJsonPath('summary.cheque_volume', '200.0000')
+            ->assertJsonPath('summary.cash_payment_volume', '0.0000')
+            ->assertJsonFragment(['type' => 'credit_card'])
+            ->assertJsonFragment(['type' => 'cheque'])
+            ->assertJsonFragment(['number' => 'CARD-STATEMENT-LIST'])
+            ->assertJsonMissing(['number' => 'PAY-INFLOW']);
+
+        $this->getJson('/api/payments?direction=outflow&active=1&status=posted&search=Credit%20Card&day_from=2026-11-12&day_to=2026-11-12')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.number', 'PAY-CARD-LIST');
+    }
+
+    public function test_payment_list_defaults_to_the_current_day(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$account, $offset, $method, $branch] = $this->accounts('expense');
+
+        foreach ([today()->subDay()->toDateString() => 100, today()->toDateString() => 250] as $date => $amount) {
+            $payment = Payment::create([
+                'number' => 'PAY-DAILY-'.$date,
+                'branch_id' => $branch->id,
+                'type' => 'chart_account',
+                'direction' => 'outflow',
+                'offset_account_id' => $offset->id,
+                'payment_date' => $date,
+                'currency' => 'PHP',
+                'amount' => $amount,
+                'status' => 'posted',
+            ]);
+            $payment->lines()->create([
+                'financial_account_id' => $account->id,
+                'payment_method_id' => $method->id,
+                'amount' => $amount,
+            ]);
+        }
+
+        $this->getJson('/api/payments?direction=outflow&active=1')
+            ->assertOk()
+            ->assertJsonPath('period.day_from', today()->toDateString())
+            ->assertJsonPath('period.day_to', today()->toDateString())
+            ->assertJsonPath('summary.total_volume', '250.0000')
+            ->assertJsonPath('summary.transaction_count', 1)
+            ->assertJsonCount(1, 'data');
     }
 
     private function accounts(string $offsetType): array

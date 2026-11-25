@@ -11,13 +11,14 @@ class LoanPayment extends Model
 
     protected $fillable = [
         'loan_id', 'payment_method_id', 'financial_account_id', 'excess_treatment', 'overpayment_amount',
-        'payment_date', 'amount', 'reference', 'notes',
+        'payment_date', 'amount', 'reference', 'notes', 'status', 'voided_by', 'voided_at', 'void_reason',
     ];
 
     protected $casts = [
         'payment_date' => 'date',
         'amount' => 'decimal:4',
         'overpayment_amount' => 'decimal:4',
+        'voided_at' => 'datetime',
     ];
 
     protected $appends = ['overdue_interest_amount', 'overdue_interest_classification'];
@@ -45,6 +46,11 @@ class LoanPayment extends Model
     public function journalEntries()
     {
         return $this->hasMany(JournalEntry::class);
+    }
+
+    public function voidedByUser()
+    {
+        return $this->belongsTo(User::class, 'voided_by');
     }
 
     public function getOverdueInterestAmountAttribute(): string

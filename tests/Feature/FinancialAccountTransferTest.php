@@ -84,6 +84,44 @@ class FinancialAccountTransferTest extends TestCase
             ->assertOk()->assertJsonPath('balance', '1000.0000');
     }
 
+    public function test_cheque_deposit_can_fund_a_checking_account_without_enabling_customer_receipts(): void
+    {
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        $cashLedger = ChartAccount::create(['code' => 'CASH-DEPOSIT', 'name' => 'Petty Cash', 'type' => 'asset']);
+        $checkingLedger = ChartAccount::create(['code' => 'CHEQUE-CHECKING', 'name' => 'Cheque Checking', 'type' => 'asset']);
+        $walletLedger = ChartAccount::create(['code' => 'CHEQUE-GCASH', 'name' => 'GCash Deposit Source', 'type' => 'asset']);
+        $equity = ChartAccount::create(['code' => 'DEPOSIT-EQUITY', 'name' => 'Opening Equity', 'type' => 'equity']);
+        $cash = $this->account('Petty Cash', 'cash', $cashLedger);
+        $checking = $this->account('Cheque Checking', 'checking_account', $checkingLedger);
+        $this->account('GCash Deposit Source', 'e_wallet', $walletLedger);
+        $checking->update(['usable_for_receipts' => false]);
+        $opening = JournalEntry::create(['kind' => 'payment', 'number' => 'OPENING-CHEQUE-DEPOSIT', 'entry_date' => '2026-11-13']);
+        $opening->lines()->createMany([
+            ['chart_account_id' => $cashLedger->id, 'debit' => 1000, 'credit' => 0],
+            ['chart_account_id' => $equity->id, 'debit' => 0, 'credit' => 1000],
+        ]);
+
+        $this->getJson('/api/cheques/deposit-options')
+            ->assertOk()
+            ->assertJsonFragment(['name' => 'Petty Cash', 'kind' => 'cash'])
+            ->assertJsonFragment(['name' => 'GCash Deposit Source', 'kind' => 'e_wallet'])
+            ->assertJsonFragment(['name' => 'Cheque Checking', 'kind' => 'checking_account']);
+
+        $this->postJson('/api/cheques/deposits', [
+            'source_financial_account_id' => $cash->id,
+            'destination_financial_account_id' => $checking->id,
+            'transfer_method' => 'cash',
+            'transfer_date' => '2026-11-13',
+            'currency' => 'PHP',
+            'amount' => 350,
+        ])->assertCreated()->assertJsonPath('status', 'posted');
+
+        $this->assertFalse($checking->fresh()->usable_for_receipts);
+        $this->getJson("/api/financial-accounts/{$checking->id}/balance")
+            ->assertOk()->assertJsonPath('balance', '350.0000');
+    }
+
     private function account(string $name, string $kind, ChartAccount $ledger): FinancialAccount
     {
         $account = FinancialAccount::create([

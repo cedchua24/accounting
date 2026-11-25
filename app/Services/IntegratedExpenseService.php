@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\Expense;
+use App\Models\ExpenseItem;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
 use App\Models\Payment;
@@ -28,7 +29,15 @@ class IntegratedExpenseService
             }
 
             $branch = $this->branch($data);
-            $chartAccount = ChartAccount::updateOrCreate(
+            $masterSource = $data['master_source'] ?? $data['source'];
+            $expenseItem = ! empty($data['external_expense_item_id'])
+                ? ExpenseItem::query()
+                    ->where('legacy_source', $masterSource.'.expenses_v2')
+                    ->where('legacy_id', $data['external_expense_item_id'])
+                    ->with('chartAccount')
+                    ->first()
+                : null;
+            $chartAccount = $expenseItem?->chartAccount ?? ChartAccount::updateOrCreate(
                 [
                     'legacy_source' => $data['source'].'.chart_of_accounts',
                     'legacy_id' => $data['external_chart_account_id'],
@@ -55,6 +64,7 @@ class IntegratedExpenseService
                 'branch_id' => $branch->id,
                 'number' => $this->sourceCode('EX', $data['source'], $data['external_expense_id']),
                 'chart_account_id' => $chartAccount->id,
+                'expense_item_id' => $expenseItem?->id,
                 'expense_date' => $data['expense_date'],
                 'currency' => $data['currency'],
                 'amount' => $data['amount'],
@@ -154,12 +164,14 @@ class IntegratedExpenseService
         $branch = Branch::where('legacy_source', $legacySource)->where('legacy_id', $data['external_branch_id'])->first();
         if ($branch) {
             $branch->update(['name' => $data['branch_name'], 'is_active' => true]);
+
             return $branch;
         }
 
         $unmapped = Branch::where('name', $data['branch_name'])->whereNull('legacy_source')->first();
         if ($unmapped) {
             $unmapped->update(['legacy_source' => $legacySource, 'legacy_id' => $data['external_branch_id']]);
+
             return $unmapped;
         }
 
@@ -182,10 +194,11 @@ class IntegratedExpenseService
 
     private function assertPaymentSelection(FinancialAccount $account, PaymentMethod $method, Branch $branch, string $currency, int $installmentCount): void
     {
-        $applications = $account->applications->pluck('application');
-        if (! $account->is_active || ! $account->usable_for_payments || $account->currency !== $currency
+        if (! $account->is_active
+            || ! $account->canPayForApplication(FinancialAccountApplication::EXPENSE_PAYMENT)
+            || $account->currency !== $currency
             || ! $account->isAvailableToBranch($branch->id)
-            || ($applications->isNotEmpty() && ! $applications->contains(FinancialAccountApplication::EXPENSE_PAYMENT))) {
+        ) {
             throw ValidationException::withMessages(['financial_account_id' => 'This account cannot pay this expense.']);
         }
         $allowedKinds = match ($method->type) {

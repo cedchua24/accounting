@@ -72,4 +72,128 @@ class IntegratedPurchaseOrderTest extends TestCase
             ->assertJsonPath('total_payment', '0.0000')
             ->assertJsonPath('balance', '3750.0000');
     }
+
+    public function test_assigned_credit_card_can_pay_a_purchase_order_without_the_cash_payment_flag(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $cardLedger = ChartAccount::create(['code' => '2102', 'name' => 'Supplier Card Payable', 'type' => 'liability']);
+        $card = FinancialAccount::create([
+            'name' => 'BDO AMEX',
+            'kind' => 'credit_card',
+            'currency' => 'PHP',
+            'chart_account_id' => $cardLedger->id,
+            'is_company_wide' => true,
+            'credit_limit' => 400000,
+            'statement_day' => 3,
+            'due_day' => 26,
+            'usable_for_receipts' => false,
+            'usable_for_payments' => false,
+        ]);
+        $card->applications()->create([
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'source' => 'manual',
+        ]);
+        $method = PaymentMethod::create([
+            'code' => 'CARD',
+            'name' => 'Credit Card',
+            'type' => 'credit_card',
+            'creates_obligation' => true,
+        ]);
+
+        $this->postJson('/api/integrations/purchase-order/payments', [
+            'source' => 'bakingstore-branch-1',
+            'external_branch_id' => 2,
+            'branch_name' => 'MDR Commonwealth',
+            'external_supplier_id' => 18,
+            'supplier_name' => 'AMAX',
+            'external_order_id' => 3014,
+            'order_date' => '2026-11-12',
+            'order_total' => 44280.40,
+            'financial_account_id' => $card->id,
+            'payment_method_id' => $method->id,
+            'payment_date' => '2026-11-12',
+            'amount' => 44280.40,
+            'currency' => 'PHP',
+            'installment_count' => 1,
+            'idempotency_key' => (string) Str::uuid(),
+        ])->assertCreated()
+            ->assertJsonPath('total_payment', '44280.4000')
+            ->assertJsonPath('balance', '0.0000')
+            ->assertJsonPath('data.0.status', 'posted');
+
+        $this->assertDatabaseHas('payment_obligations', [
+            'type' => 'credit_card_statement',
+            'financial_account_id' => $card->id,
+            'principal_amount' => 44280.4000,
+        ]);
+        $this->assertSame('44280.4000', $card->fresh()->current_balance);
+        $this->assertSame('355719.6000', $card->fresh()->available_balance);
+    }
+
+    public function test_cheque_payment_requires_a_due_date_and_creates_a_linked_cheque_entry(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $checkingLedger = ChartAccount::create(['code' => '1008', 'name' => 'Supplier Checking', 'type' => 'asset']);
+        $checking = FinancialAccount::create([
+            'name' => 'BDO Checking Account',
+            'kind' => 'checking_account',
+            'currency' => 'PHP',
+            'chart_account_id' => $checkingLedger->id,
+            'is_company_wide' => true,
+            'usable_for_payments' => true,
+        ]);
+        $checking->applications()->create([
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'source' => 'manual',
+        ]);
+        $method = PaymentMethod::create([
+            'code' => 'CHEQUE',
+            'name' => 'Cheque',
+            'type' => 'cheque',
+        ]);
+        $payload = [
+            'source' => 'bakingstore-branch-1',
+            'external_branch_id' => 2,
+            'branch_name' => 'MDR Commonwealth',
+            'external_supplier_id' => 18,
+            'supplier_name' => 'AMAX',
+            'external_order_id' => 3015,
+            'order_date' => '2026-11-12',
+            'order_total' => 10000,
+            'financial_account_id' => $checking->id,
+            'payment_method_id' => $method->id,
+            'payment_date' => '2026-11-12',
+            'amount' => 10000,
+            'currency' => 'PHP',
+            'idempotency_key' => (string) Str::uuid(),
+        ];
+
+        $this->postJson('/api/integrations/purchase-order/payments', $payload)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('cheque_due_date');
+
+        $response = $this->postJson('/api/integrations/purchase-order/payments', [
+            ...$payload,
+            'cheque_due_date' => '2026-12-12',
+        ])->assertCreated()
+            ->assertJsonPath('total_payment', '10000.0000')
+            ->assertJsonPath('balance', '0.0000');
+        $paymentId = $response->json('data.0.id');
+
+        $this->assertDatabaseHas('cheques', [
+            'payment_id' => $paymentId,
+            'financial_account_id' => $checking->id,
+            'issue_date' => '2026-11-12 00:00:00',
+            'due_date' => '2026-12-12 00:00:00',
+            'amount' => 10000,
+            'status' => 'pending',
+        ]);
+
+        $this->postJson("/api/payments/{$paymentId}/void", ['reason' => 'Supplier payment correction'])
+            ->assertOk();
+        $this->assertDatabaseHas('cheques', [
+            'payment_id' => $paymentId,
+            'status' => 'cancelled',
+        ]);
+    }
 }

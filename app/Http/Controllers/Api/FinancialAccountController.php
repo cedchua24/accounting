@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreFinancialAccountRequest;
 use App\Http\Requests\UpdateFinancialAccountRequest;
 use App\Models\FinancialAccount;
+use App\Models\FinancialAccountApplication;
+use App\Models\FinancialAccountApplicationType;
 use App\Models\JournalEntry;
 use App\Models\JournalLine;
 use App\Models\PaymentMethod;
@@ -37,6 +39,13 @@ class FinancialAccountController extends Controller
         $paymentMethod = isset($filters['payment_method_id'])
             ? PaymentMethod::find($filters['payment_method_id'])
             : null;
+        $application = $filters['application'] ?? (isset($filters['application_id'])
+            ? FinancialAccountApplicationType::whereKey($filters['application_id'])->value('code')
+            : null);
+        $allowsCreditCardPayment = in_array($application, [
+            FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            FinancialAccountApplication::EXPENSE_PAYMENT,
+        ], true);
 
         $accounts = FinancialAccount::with('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'defaultDebitAccount', 'applications')
             ->when($request->branch_id, fn ($query, $branch) => $query->availableToBranch((int) $branch))
@@ -55,7 +64,12 @@ class FinancialAccountController extends Controller
             ->when($filters['application_id'] ?? null, fn ($query, $applicationId) => $query->whereHas('applications', fn ($usage) => $usage->where('application_id', $applicationId)))
             ->when(! isset($filters['application_id']) && ($filters['application'] ?? null), fn ($query) => $query->whereHas('applications.type', fn ($type) => $type->where('code', $filters['application'])))
             ->when($request->boolean('receipts'), fn ($query) => $query->where('usable_for_receipts', true))
-            ->when($request->boolean('payments'), fn ($query) => $query->where('usable_for_payments', true))
+            ->when($request->boolean('payments'), fn ($query) => $query->where(function ($paymentAccounts) use ($allowsCreditCardPayment) {
+                $paymentAccounts->where('usable_for_payments', true);
+                if ($allowsCreditCardPayment) {
+                    $paymentAccounts->orWhere('kind', 'credit_card');
+                }
+            }))
             ->when($request->has('active'), fn ($query) => $query->where('is_active', $request->boolean('active')))
             ->orderBy('name')->paginate();
 

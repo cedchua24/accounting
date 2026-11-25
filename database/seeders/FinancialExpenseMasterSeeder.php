@@ -57,6 +57,7 @@ class FinancialExpenseMasterSeeder extends Seeder
 
         $categories = [
             'BANK_FEES' => ['Bank and E-Wallet Charges', $accounts['bank_fees'], 10],
+            'CHEQUE' => ['Cheque Fees and Charges', $accounts['bank_fees'], 15],
             'CREDIT_CARD_FEES' => ['Credit Card Interest and Fees', $accounts['card_interest'], 20],
             'LOAN_COSTS' => ['Loan Interest and Penalties', $accounts['loan_interest'], 30],
         ];
@@ -78,10 +79,12 @@ class FinancialExpenseMasterSeeder extends Seeder
             ['BANK_SERVICE_CHARGE', 'Bank Service Charge', 'BANK_FEES', $accounts['bank_fees'], 10],
             ['BANK_TRANSFER_FEE', 'Bank Transfer Fee', 'BANK_FEES', $accounts['bank_fees'], 20],
             ['E_WALLET_FEE', 'E-Wallet Transfer Fee', 'BANK_FEES', $accounts['bank_fees'], 30],
+            ['CHEQUE_FEE', 'Cheque Fee', 'CHEQUE', $accounts['bank_fees'], 10],
             ['CREDIT_CARD_INTEREST', 'Credit Card Interest', 'CREDIT_CARD_FEES', $accounts['card_interest'], 10],
             ['CC_MONTHLY_MEMBERSHIP', 'Credit Card Monthly Membership Fee', 'CREDIT_CARD_FEES', $accounts['card_fees'], 20],
             ['CC_ANNUAL_FEE', 'Credit Card Annual Fee', 'CREDIT_CARD_FEES', $accounts['card_fees'], 30],
             ['CC_OVERLIMIT_FEE', 'Credit Card Overlimit Fee', 'CREDIT_CARD_FEES', $accounts['card_fees'], 40],
+            ['CREDIT_CARD_PENALTY', 'Credit Card Penalty', 'CREDIT_CARD_FEES', $accounts['card_fees'], 50],
             ['LOAN_INTEREST', 'Loan Interest Expense', 'LOAN_COSTS', $accounts['loan_interest'], 10],
             ['LOAN_OVERDUE_INTEREST', 'Loan Overdue Interest', 'LOAN_COSTS', $accounts['loan_overdue'], 20],
         ];

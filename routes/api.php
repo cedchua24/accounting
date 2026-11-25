@@ -5,6 +5,7 @@ use App\Http\Controllers\Api\BranchController;
 use App\Http\Controllers\Api\ChartAccountController;
 use App\Http\Controllers\Api\ChartAccountGroupController;
 use App\Http\Controllers\Api\ChequeController;
+use App\Http\Controllers\Api\CollectionController;
 use App\Http\Controllers\Api\CounterpartyController;
 use App\Http\Controllers\Api\CreditCardController;
 use App\Http\Controllers\Api\CustomerPaymentReconciliationController;
@@ -53,9 +54,12 @@ use Illuminate\Support\Facades\Route;
 
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:5,1');
 Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:5,1');
+Route::post('/integrations/bakingstore/session', [AuthController::class, 'exchangeBakingStoreSession'])
+    ->middleware('throttle:10,1');
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
+    Route::get('/collections', [CollectionController::class, 'index']);
     Route::get('/dashboard/total-cash-balance', [DashboardController::class, 'totalCashBalance']);
     Route::get('/dashboard/collections', [DashboardController::class, 'collections']);
     Route::get('/dashboard/payments', [DashboardController::class, 'payments']);
@@ -67,11 +71,15 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/financial-account-types', [FinancialAccountTypeController::class, 'index']);
     Route::get('/transaction-types', [TransactionTypeController::class, 'index']);
     Route::get('/credit-cards', [CreditCardController::class, 'index']);
+    Route::post('/credit-cards/deposits', [CreditCardController::class, 'deposit']);
+    Route::get('/credit-cards/paid-transactions', [CreditCardController::class, 'paidTransactions']);
+    Route::post('/credit-cards/payments/{payment}/void', [CreditCardController::class, 'voidPayment']);
     Route::get('/credit-cards/{financialAccount}', [CreditCardController::class, 'show']);
     Route::get('/credit-cards/{financialAccount}/payment-methods', [CreditCardController::class, 'paymentMethods']);
     Route::get('/credit-cards/{financialAccount}/funding-accounts', [CreditCardController::class, 'fundingAccounts']);
     Route::post('/credit-cards/{financialAccount}/transactions', [CreditCardController::class, 'storeTransaction']);
     Route::post('/credit-cards/{financialAccount}/payments', [CreditCardController::class, 'pay']);
+    Route::post('/credit-cards/{financialAccount}/settle-from-balance', [CreditCardController::class, 'settleFromBalance']);
     Route::get('/credit-cards/{financialAccount}/adjustments', [CreditCardController::class, 'adjustments']);
     Route::post('/credit-cards/{financialAccount}/adjustments', [CreditCardController::class, 'storeAdjustment']);
     Route::get('/credit-cards/{financialAccount}/adjustments/{financialAccountAdjustment}', [CreditCardController::class, 'showAdjustment']);
@@ -114,10 +122,18 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/expenses/{expense}/approve', [ExpenseController::class, 'approve']);
     Route::post('/expenses/{expense}/reject', [ExpenseController::class, 'reject']);
     Route::apiResource('payments', PaymentController::class)->only(['index', 'store', 'show', 'destroy']);
+    Route::get('/cheques/deposit-options', [ChequeController::class, 'depositOptions']);
+    Route::post('/cheques/deposits', [ChequeController::class, 'deposit']);
+    Route::get('/cheques/checking-accounts', [ChequeController::class, 'checkingAccounts']);
+    Route::get('/cheques/checking-accounts/{financialAccount}', [ChequeController::class, 'checkingAccount']);
     Route::apiResource('cheques', ChequeController::class);
     Route::post('/cheques/{cheque}/mark-paid', [ChequeController::class, 'markPaid']);
+    Route::get('/cheques/{cheque}/settlement-options', [ChequeController::class, 'settlementOptions']);
+    Route::post('/cheques/{cheque}/settle', [ChequeController::class, 'settle']);
+    Route::post('/cheques/{cheque}/void-settlement', [ChequeController::class, 'voidSettlement']);
     Route::get('/loans/creation-options', [LoanController::class, 'creationOptions']);
     Route::get('/loans/upcoming-dues', [LoanController::class, 'upcomingDues']);
+      Route::get('/loan-payments', [LoanController::class, 'paidPayments']);
     Route::get('/loan-installments/upcoming-dues', [LoanController::class, 'upcomingDues']);
     Route::get('/loans/list', [LoanController::class, 'index']);
     Route::apiResource('loans', LoanController::class);
@@ -126,6 +142,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/loans/{loan}/payment-accounts', [LoanController::class, 'paymentAccounts']);
     Route::get('/loans/{loan}/payments', [LoanController::class, 'payments']);
     Route::post('/loans/{loan}/payments', [LoanController::class, 'storePayment']);
+      Route::post('/loans/{loan}/payments/{loanPayment}/void', [LoanController::class, 'voidPayment']);
     Route::delete('/loans/{loan}/payments/{loanPayment}', [LoanController::class, 'destroyPayment']);
     Route::patch('/loans/{loan}/installments/{loanInstallment}', [LoanInstallmentController::class, 'update']);
     Route::get('/loans/{loan}/installments/{loanInstallment}/adjustments', [LoanInstallmentController::class, 'adjustments']);

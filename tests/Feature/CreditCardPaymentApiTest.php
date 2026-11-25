@@ -5,10 +5,13 @@ namespace Tests\Feature;
 use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\FinancialAccount;
+use App\Models\FinancialInstitution;
+use App\Models\ExpenseItem;
 use App\Models\JournalEntry;
 use App\Models\PaymentMethod;
 use App\Models\PaymentObligation;
 use App\Models\User;
+use App\Models\UserAccount;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -16,6 +19,241 @@ use Tests\TestCase;
 class CreditCardPaymentApiTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_global_card_deposit_creates_credit_before_a_transaction_can_be_posted(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $branch = $this->branch();
+        $bankLedger = ChartAccount::create(['code' => 'PREPAID-BANK', 'name' => 'Prepaid Bank', 'type' => 'asset']);
+        $cardLedger = ChartAccount::create(['code' => 'PREPAID-CARD', 'name' => 'Prepaid Card', 'type' => 'liability']);
+        $purchaseLedger = ChartAccount::create(['code' => 'PREPAID-PURCHASE', 'name' => 'Card Purchases', 'type' => 'expense']);
+        $equity = ChartAccount::create(['code' => 'PREPAID-EQUITY', 'name' => 'Opening Equity', 'type' => 'equity']);
+        $bank = FinancialAccount::create([
+            'name' => 'Funding Bank', 'kind' => 'bank_account', 'currency' => 'PHP',
+            'chart_account_id' => $bankLedger->id, 'is_company_wide' => true,
+            'usable_for_payments' => true,
+        ]);
+        $institution = FinancialInstitution::create([
+            'code' => 'PREPAID-BANK-INSTITUTION', 'name' => 'Deposit Bank', 'type' => 'bank',
+        ]);
+        $holder = UserAccount::create([
+            'code' => 'PREPAID-HOLDER', 'type' => 'individual', 'name' => 'CARD HOLDER',
+        ]);
+        $card = FinancialAccount::create([
+            'name' => 'Deposit First Card', 'kind' => 'credit_card', 'currency' => 'PHP',
+            'chart_account_id' => $cardLedger->id, 'default_debit_account_id' => $purchaseLedger->id,
+            'financial_institution_id' => $institution->id, 'account_holder' => $holder->id,
+            'is_company_wide' => true, 'credit_limit' => 0, 'statement_day' => 17, 'due_day' => 7,
+        ]);
+        $transfer = PaymentMethod::create([
+            'code' => 'PREPAID-TRANSFER', 'name' => 'Online Transfer', 'type' => 'bank_transfer',
+        ]);
+        PaymentMethod::create([
+            'code' => 'PREPAID-CARD-METHOD', 'name' => 'Credit Card', 'type' => 'credit_card',
+            'creates_obligation' => true,
+        ]);
+        $opening = JournalEntry::create([
+            'kind' => 'payment', 'number' => 'PREPAID-OPENING', 'entry_date' => '2026-11-01',
+        ]);
+        $opening->lines()->createMany([
+            ['chart_account_id' => $bankLedger->id, 'debit' => 1000, 'credit' => 0],
+            ['chart_account_id' => $equity->id, 'debit' => 0, 'credit' => 1000],
+        ]);
+
+        $transaction = [
+            'payment_date' => '2026-11-15', 'amount' => 300,
+            'idempotency_key' => '04ee076b-b81c-4b67-8608-e257d2bf1501',
+        ];
+        $this->postJson("/api/credit-cards/{$card->id}/transactions", $transaction)
+            ->assertUnprocessable()->assertJsonValidationErrors('amount');
+
+        $depositResponse = $this->postJson('/api/credit-cards/deposits', [
+            'credit_card_id' => $card->id,
+            'funding_account_id' => $bank->id,
+            'payment_method_id' => $transfer->id,
+            'payment_date' => '2026-11-15',
+            'amount' => 500,
+            'reference' => 'CARD-DEPOSIT-1',
+            'idempotency_key' => '8bb0197f-1456-4790-ab37-2d7616822c7f',
+        ])->assertCreated()
+            ->assertJsonPath('unapplied_credit_amount', '500.0000')
+            ->assertJsonPath('payment.status', 'posted');
+        $depositPaymentId = $depositResponse->json('payment.id');
+        $this->assertSame('-500.0000', $card->fresh()->current_balance);
+        $this->assertSame('500.0000', $card->fresh()->available_balance);
+
+        $this->getJson("/api/credit-cards/paid-transactions?credit_card_id={$card->id}&account_holder_id={$holder->id}&financial_institution_id={$institution->id}")
+            ->assertOk()
+            ->assertJsonPath('summary.transaction_count', 1)
+            ->assertJsonPath('summary.total_paid', '500.0000')
+            ->assertJsonPath('summary.totals_by_currency.0.currency', 'PHP')
+            ->assertJsonPath('summary.totals_by_currency.0.total_paid', '500.0000')
+            ->assertJsonPath('data.0.offset_account.financial_account.id', $card->id)
+            ->assertJsonPath('data.0.offset_account.financial_account.user_account.id', $holder->id)
+            ->assertJsonPath('filters.credit_cards.0.id', $card->id)
+            ->assertJsonPath('filters.account_holders.0.id', $holder->id)
+            ->assertJsonPath('filters.institutions.0.id', $institution->id);
+
+        $this->postJson("/api/credit-cards/{$card->id}/transactions", $transaction)
+            ->assertCreated()->assertJsonPath('status', 'posted');
+        $this->assertDatabaseCount('payment_allocations', 0);
+        $this->assertSame('-200.0000', $card->fresh()->current_balance);
+        $this->assertSame('200.0000', $card->fresh()->available_balance);
+        $this->getJson("/api/credit-cards/{$card->id}?as_of=2026-11-15")
+            ->assertOk()
+            ->assertJsonPath('outstanding_balance', '300.0000')
+            ->assertJsonPath('deposited_amount', '500.0000')
+            ->assertJsonPath('deposit_balance', '500.0000')
+            ->assertJsonPath('available_credit', '200.0000');
+
+        $this->postJson("/api/credit-cards/{$card->id}/settle-from-balance", [
+            'payment_date' => '2026-11-15',
+            'amount' => 300,
+        ])->assertCreated()
+            ->assertJsonPath('payment_mode', 'exact')
+            ->assertJsonPath('deposit_balance_before', '500.0000')
+            ->assertJsonPath('deposit_balance_after', '200.0000')
+            ->assertJsonPath('amount_due_after', '0.0000');
+        $this->assertSame('-200.0000', $card->fresh()->current_balance);
+        $this->assertSame('200.0000', $card->fresh()->available_balance);
+        $this->getJson("/api/credit-cards/{$card->id}?as_of=2026-11-15")
+            ->assertOk()
+            ->assertJsonPath('outstanding_balance', '0.0000')
+            ->assertJsonPath('deposit_balance', '200.0000')
+            ->assertJsonPath('amount_due', '0.0000');
+
+        $this->postJson("/api/credit-cards/payments/{$depositPaymentId}/void", [
+            'reason' => 'Duplicate card deposit entered by mistake',
+        ])->assertOk()
+            ->assertJsonPath('status', 'voided')
+            ->assertJsonPath('void_reason', 'Duplicate card deposit entered by mistake');
+
+        $this->assertSame('1000.0000', $bank->fresh()->current_balance);
+        $this->assertSame('300.0000', $card->fresh()->current_balance);
+        $this->assertSame('-300.0000', $card->fresh()->available_balance);
+        $this->getJson("/api/credit-cards/{$card->id}?as_of=2026-11-15")
+            ->assertOk()
+            ->assertJsonPath('outstanding_balance', '300.0000')
+            ->assertJsonPath('deposit_balance', '0.0000')
+            ->assertJsonPath('amount_due', '300.0000');
+        $this->getJson("/api/credit-cards/paid-transactions?credit_card_id={$card->id}")
+            ->assertOk()
+            ->assertJsonPath('summary.transaction_count', 1)
+            ->assertJsonPath('summary.posted_count', 0)
+            ->assertJsonPath('summary.voided_count', 1)
+            ->assertJsonPath('summary.total_paid', '0.0000')
+            ->assertJsonPath('data.0.status', 'voided')
+            ->assertJsonPath('data.0.void_reason', 'Duplicate card deposit entered by mistake');
+
+    }
+
+    public function test_deposit_payment_can_include_a_linked_interest_expense_in_one_settlement(): void
+    {
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
+        $branch = $this->branch();
+        $bankLedger = ChartAccount::create(['code' => 'CC-PAY-BANK', 'name' => 'Card Payment Bank', 'type' => 'asset']);
+        $cardLedger = ChartAccount::create(['code' => 'CC-PAYABLE', 'name' => 'Credit Card Payable', 'type' => 'liability']);
+        $interestLedger = ChartAccount::query()->where('code', 'CC-INTEREST-EXPENSE')->firstOrFail();
+        $interestItem = ExpenseItem::query()->where('system_key', 'CREDIT_CARD_INTEREST')->firstOrFail();
+        $equity = ChartAccount::create(['code' => 'CC-PAY-EQUITY', 'name' => 'Opening Equity', 'type' => 'equity']);
+        $bank = FinancialAccount::create([
+            'name' => 'Operating Bank', 'kind' => 'bank_account', 'currency' => 'PHP',
+            'chart_account_id' => $bankLedger->id, 'is_company_wide' => true,
+            'usable_for_payments' => true,
+        ]);
+        $card = FinancialAccount::create([
+            'name' => 'Credit Card Test', 'kind' => 'credit_card', 'currency' => 'PHP',
+            'chart_account_id' => $cardLedger->id, 'is_company_wide' => true,
+            'credit_limit' => 100000, 'statement_day' => 17, 'due_day' => 7,
+        ]);
+        $method = PaymentMethod::create([
+            'code' => 'CC-PAY-TRANSFER', 'name' => 'Online Transfer', 'type' => 'bank_transfer',
+        ]);
+        $opening = JournalEntry::create([
+            'kind' => 'payment', 'number' => 'CC-PAY-OPENING', 'entry_date' => '2026-11-01',
+        ]);
+        $opening->lines()->createMany([
+            ['chart_account_id' => $bankLedger->id, 'debit' => 20000, 'credit' => 0],
+            ['chart_account_id' => $equity->id, 'debit' => 0, 'credit' => 20000],
+            ['chart_account_id' => $interestLedger->id, 'debit' => 12000, 'credit' => 0],
+            ['chart_account_id' => $cardLedger->id, 'debit' => 0, 'credit' => 12000],
+        ]);
+        $statement = $this->statement($card, $branch, 'CC-STATEMENT-12000', '2026-10-17', '2026-11-07', 12000);
+        $statement->update(['branch_id' => null]);
+
+        $this->postJson('/api/credit-cards/deposits', [
+            'credit_card_id' => $card->id,
+            'funding_account_id' => $bank->id,
+            'payment_method_id' => $method->id,
+            'payment_date' => '2026-11-18',
+            'amount' => 12500,
+            'reference' => 'CARD-PAYMENT-12500',
+        ])->assertCreated()->assertJsonPath('amount', '12500.0000');
+
+        $this->postJson("/api/credit-cards/{$card->id}/settle-from-balance", [
+            'payment_date' => '2026-11-18',
+            'statement_id' => $statement->id,
+            'amount' => 12500,
+            'additional_expense_amount' => 500,
+            'expense_item_id' => $interestItem->id,
+            'expense_reason' => 'Credit-card interest included in the payment',
+            'expense_reference' => 'CC-STATEMENT-12000',
+        ])->assertCreated()
+            ->assertJsonPath('payment_mode', 'exact')
+            ->assertJsonPath('amount_due_before', '12500.0000')
+            ->assertJsonPath('additional_expense_amount', '500.0000')
+            ->assertJsonPath('expense_adjustment.adjustment_amount', '500.0000')
+            ->assertJsonPath('expense.amount', '500.0000')
+            ->assertJsonPath('expense.expense_item.system_key', 'CREDIT_CARD_INTEREST')
+            ->assertJsonPath('expense.expense_item.category.code', 'CREDIT_CARD_FEES')
+            ->assertJsonPath('expense.financial_account.id', $card->id)
+            ->assertJsonPath('expense.payment_obligation.id', $statement->id)
+            ->assertJsonPath('deposit_balance_before', '12500.0000')
+            ->assertJsonPath('deposit_balance_after', '0.0000')
+            ->assertJsonPath('amount_due_after', '0.0000');
+
+        $this->assertDatabaseHas('payment_obligations', [
+            'id' => $statement->id, 'adjustment_amount' => 500, 'status' => 'paid',
+        ]);
+        $this->assertDatabaseHas('expenses', [
+            'expense_item_id' => $interestItem->id,
+            'financial_account_id' => $card->id,
+            'payment_obligation_id' => $statement->id,
+            'branch_id' => null,
+            'amount' => 500,
+            'status' => 'paid',
+            'source_type' => 'credit_card_adjustment',
+            'system_generated' => true,
+        ]);
+        $this->assertDatabaseHas('payment_allocations', [
+            'payment_obligation_id' => $statement->id, 'amount' => 12500,
+        ]);
+        $this->assertDatabaseHas('journal_lines', [
+            'chart_account_id' => $interestLedger->id, 'debit' => 500, 'credit' => 0,
+        ]);
+        $this->assertDatabaseHas('journal_lines', [
+            'chart_account_id' => $cardLedger->id, 'debit' => 0, 'credit' => 500,
+        ]);
+        $this->getJson("/api/credit-cards/{$card->id}")
+            ->assertOk()
+            ->assertJsonPath('statement_history.0.linked_expenses.0.expense_item.system_key', 'CREDIT_CARD_INTEREST')
+            ->assertJsonPath('statement_history.0.linked_expenses.0.amount', '500.0000');
+        $this->getJson("/api/credit-cards/paid-transactions?credit_card_id={$card->id}")
+            ->assertOk()
+            ->assertJsonPath('data.0.allocations.0.amount', '12500.0000')
+            ->assertJsonPath('data.0.allocations.0.obligation.linked_expenses.0.amount', '500.0000')
+            ->assertJsonPath('data.0.allocations.0.obligation.linked_expenses.0.description', 'Credit-card interest included in the payment')
+            ->assertJsonPath('data.0.allocations.0.obligation.linked_expenses.0.expense_item.name', 'Credit Card Interest');
+        $this->getJson("/api/expenses/ledger?financial_account_id={$card->id}")
+            ->assertOk()
+            ->assertJsonPath('data.0.created_by_name', $user->name ?? $user->username)
+            ->assertJsonPath('data.0.financial_account.id', $card->id)
+            ->assertJsonPath('data.0.payee_name', null);
+        $this->getJson("/api/expenses/ledger?financial_account_id={$bank->id}")
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
+    }
 
     public function test_credit_card_supports_partial_exact_and_overpayments(): void
     {

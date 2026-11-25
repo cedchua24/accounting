@@ -145,12 +145,17 @@ class ExpenseController extends Controller
         return [
             'branch', 'payee', 'chartAccount.group',
             'expenseItem.category.expenseType', 'creator', 'approver',
+            'financialAccount.institution', 'paymentObligation',
+            'financialAccountAdjustment',
         ];
     }
 
     private function present(Expense $expense): array
     {
         $paid = bcadd((string) ($expense->paid_amount ?? 0), '0', 4);
+        if ($expense->status === 'paid' && bccomp($paid, '0.0000', 4) === 0) {
+            $paid = bcadd((string) $expense->amount, '0', 4);
+        }
         $balance = bcsub((string) $expense->amount, $paid, 4);
 
         return [

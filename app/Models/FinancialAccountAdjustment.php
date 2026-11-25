@@ -45,6 +45,11 @@ class FinancialAccountAdjustment extends Model
         return $this->hasMany(JournalEntry::class);
     }
 
+    public function linkedExpense()
+    {
+        return $this->hasOne(Expense::class);
+    }
+
     public function createdBy()
     {
         return $this->belongsTo(User::class, 'created_by');

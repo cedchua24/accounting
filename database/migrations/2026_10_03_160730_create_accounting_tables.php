@@ -104,7 +104,7 @@ return new class extends Migration
 
         Schema::create('expenses', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('branch_id')->constrained()->restrictOnDelete();
+            $table->foreignId('branch_id')->nullable()->constrained()->restrictOnDelete();
             $table->string('number', 50)->unique();
             $table->foreignId('payee_id')->nullable()->constrained('counterparties')->nullOnDelete();
             $table->foreignId('chart_account_id')->constrained()->restrictOnDelete();

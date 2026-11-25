@@ -48,6 +48,21 @@ class Cheque extends Model
         return $this->belongsTo(Payment::class);
     }
 
+    public function settlement()
+    {
+        return $this->hasOne(ChequeSettlement::class)->latestOfMany();
+    }
+
+    public function settlements()
+    {
+        return $this->hasMany(ChequeSettlement::class);
+    }
+
+    public function linkedExpenses()
+    {
+        return $this->hasMany(Expense::class);
+    }
+
     public function creator()
     {
         return $this->belongsTo(User::class, 'created_by');

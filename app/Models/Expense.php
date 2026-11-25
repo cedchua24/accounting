@@ -11,6 +11,8 @@ class Expense extends Model
 
     protected $fillable = [
         'branch_id', 'number', 'payee_id', 'chart_account_id', 'expense_item_id',
+        'financial_account_id', 'payment_obligation_id', 'financial_account_adjustment_id',
+        'cheque_id', 'cheque_settlement_id',
         'expense_date', 'currency', 'amount', 'status', 'description', 'reference',
         'approval_status', 'approval_notes', 'created_by', 'approved_by', 'approved_at',
         'is_received', 'received_date', 'source_type', 'source_id', 'system_generated',
@@ -44,6 +46,31 @@ class Expense extends Model
     public function expenseItem()
     {
         return $this->belongsTo(ExpenseItem::class);
+    }
+
+    public function financialAccount()
+    {
+        return $this->belongsTo(FinancialAccount::class);
+    }
+
+    public function paymentObligation()
+    {
+        return $this->belongsTo(PaymentObligation::class);
+    }
+
+    public function financialAccountAdjustment()
+    {
+        return $this->belongsTo(FinancialAccountAdjustment::class);
+    }
+
+    public function cheque()
+    {
+        return $this->belongsTo(Cheque::class);
+    }
+
+    public function chequeSettlement()
+    {
+        return $this->belongsTo(ChequeSettlement::class);
     }
 
     public function creator()

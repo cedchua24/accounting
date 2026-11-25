@@ -42,7 +42,14 @@ class RouteServiceProvider extends ServiceProvider
     protected function configureRateLimiting(): void
     {
         RateLimiter::for('api', function (Request $request) {
-            return Limit::perMinute(60)->by($request->user()?->id ?: $request->ip());
+            $bearerToken = $request->bearerToken();
+            $requestKey = $request->user()?->getAuthIdentifier()
+                ?? ($bearerToken ? hash('sha256', $bearerToken) : $request->ip());
+
+            // The accounting portal loads several dashboard and lookup resources in
+            // parallel. Key authenticated traffic by its session token because the
+            // API throttle middleware executes before Sanctum resolves the user.
+            return Limit::perMinute($bearerToken ? 300 : 60)->by($requestKey);
         });
     }
 }

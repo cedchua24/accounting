@@ -79,7 +79,7 @@ class LoanService
             if ($paymentDate->lt($loan->start_date)) {
                 throw ValidationException::withMessages(['payment_date' => 'The payment date cannot be before the loan start date.']);
             }
-            $latestPaymentDate = $loan->payments()->max('payment_date');
+            $latestPaymentDate = $loan->payments()->where('status', 'posted')->max('payment_date');
             if ($latestPaymentDate && $paymentDate->lt(Carbon::parse($latestPaymentDate))) {
                 throw ValidationException::withMessages([
                     'payment_date' => 'Backdated payments cannot precede an existing loan payment.',
@@ -155,26 +155,69 @@ class LoanService
         });
     }
 
-    public function deletePayment(LoanPayment $payment): void
+    public function voidPayment(LoanPayment $payment, string $reason, ?int $userId = null): LoanPayment
     {
-        DB::transaction(function () use ($payment) {
+        return DB::transaction(function () use ($payment, $reason, $userId) {
             $loan = Loan::query()->lockForUpdate()->findOrFail($payment->loan_id);
-            $latestPayment = $loan->payments()->latest('payment_date')->latest('id')->first();
-            if (! $latestPayment || $latestPayment->isNot($payment)) {
+            $payment = LoanPayment::query()->lockForUpdate()->findOrFail($payment->id);
+            if ($payment->status === 'voided') {
                 throw ValidationException::withMessages([
-                    'payment' => 'Only the most recent loan payment can be deleted.',
+                    'payment' => 'This loan payment is already voided.',
                 ]);
             }
-            $payment->journalEntries()->with('lines')->get()->each(function ($entry) {
-                $entry->lines->each->delete();
-                $entry->delete();
-            });
-            $payment->delete();
+            $latestPayment = $loan->payments()
+                ->where('status', 'posted')
+                ->latest('payment_date')
+                ->latest('id')
+                ->first();
+            if (! $latestPayment || $latestPayment->isNot($payment)) {
+                throw ValidationException::withMessages([
+                    'payment' => 'Only the most recent posted loan payment can be voided.',
+                ]);
+            }
+
+            $original = $payment->journalEntries()
+                ->where('kind', 'payment')
+                ->with('lines')
+                ->oldest('id')
+                ->firstOrFail();
+            $reversal = $payment->journalEntries()->create([
+                'kind' => 'reversal',
+                'number' => "VOID-{$original->number}",
+                'entry_date' => now()->toDateString(),
+                'memo' => "Voided loan payment {$loan->number}: ".trim($reason),
+                'created_by' => $userId,
+            ]);
+            $reversal->lines()->createMany($original->lines->map(fn ($line) => [
+                'branch_id' => $line->branch_id,
+                'chart_account_id' => $line->chart_account_id,
+                'counterparty_id' => $line->counterparty_id,
+                'debit' => $line->credit,
+                'credit' => $line->debit,
+                'description' => "Reversal: {$line->description}",
+            ])->all());
+            $payment->update([
+                'status' => 'voided',
+                'voided_by' => $userId,
+                'voided_at' => now(),
+                'void_reason' => trim($reason),
+            ]);
             if ($loan->status !== 'cancelled') {
                 $loan->update(['status' => 'active']);
                 $this->refreshLoanStatus($loan);
             }
+
+            return $payment->fresh([
+                'loan.financialInstitution', 'loan.userAccount', 'loan.counterparty',
+                'paymentMethod', 'financialAccount.institution', 'allocations.installment',
+                'journalEntries.lines.chartAccount', 'voidedByUser',
+            ]);
         });
+    }
+
+    public function deletePayment(LoanPayment $payment): void
+    {
+        $this->voidPayment($payment, 'Voided through the legacy delete endpoint.');
     }
 
     public function adjustInstallment(
@@ -195,7 +238,10 @@ class LoanService
                 ]);
             }
 
-            $allocations = $installment->allocations()->lockForUpdate()->get();
+            $allocations = $installment->allocations()
+                ->whereHas('payment', fn ($payment) => $payment->where('status', 'posted'))
+                ->lockForUpdate()
+                ->get();
             $principalPaid = $allocations->sum(fn ($allocation) => $this->units($allocation->principal_amount));
             $interestPaid = $allocations->sum(fn ($allocation) => $this->units($allocation->interest_amount));
             $oldPrincipal = $this->units($installment->principal_due);
@@ -304,7 +350,7 @@ class LoanService
         ]);
 
         $payments = $loan->payments
-            ->filter(fn ($payment) => $payment->payment_date->lte($date))
+            ->filter(fn ($payment) => $payment->status !== 'voided' && $payment->payment_date->lte($date))
             ->values();
         $installmentOrder = $loan->installments->pluck('installment_number', 'id');
         $paymentTargets = $payments
@@ -322,7 +368,9 @@ class LoanService
         $overdueInterestPaidTotal = 0;
         foreach ($loan->installments as $installment) {
             $installment->setRelation('allocations', $installment->allocations
-                ->filter(fn ($allocation) => $allocation->payment && $allocation->payment->payment_date->lte($date))
+                ->filter(fn ($allocation) => $allocation->payment
+                    && $allocation->payment->status !== 'voided'
+                    && $allocation->payment->payment_date->lte($date))
                 ->values());
             $scheduled = $this->units($installment->scheduled_amount);
             $scheduledPaid = $this->units($installment->principal_paid) + $this->units($installment->interest_paid);
@@ -455,7 +503,9 @@ class LoanService
         $latePaid = 0;
         $lateWaived = 0;
         $allocations = $installment->allocations
-            ->filter(fn ($allocation) => $allocation->payment && $allocation->payment->payment_date->lte($asOf))
+            ->filter(fn ($allocation) => $allocation->payment
+                && $allocation->payment->status !== 'voided'
+                && $allocation->payment->payment_date->lte($asOf))
             ->sortBy(fn ($allocation) => $allocation->payment->payment_date->format('Y-m-d').' '.str_pad((string) $allocation->id, 20, '0', STR_PAD_LEFT));
 
         foreach ($allocations as $allocation) {
@@ -520,7 +570,9 @@ class LoanService
         $scheduled = $this->units($loan->total_amount);
         $paid = $this->units(DB::table('loan_payment_allocations')
             ->join('loan_installments', 'loan_installments.id', '=', 'loan_payment_allocations.loan_installment_id')
+            ->join('loan_payments', 'loan_payments.id', '=', 'loan_payment_allocations.loan_payment_id')
             ->where('loan_installments.loan_id', $loan->id)
+            ->where('loan_payments.status', 'posted')
             ->selectRaw('COALESCE(SUM(loan_payment_allocations.principal_amount + loan_payment_allocations.interest_amount), 0) AS paid')
             ->value('paid'));
         $loan->update(['status' => $paid >= $scheduled ? 'paid' : 'active']);

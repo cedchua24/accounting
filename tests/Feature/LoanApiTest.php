@@ -112,7 +112,8 @@ class LoanApiTest extends TestCase
 
     public function test_borrowed_loan_payment_reduces_selected_financial_account_balance(): void
     {
-        Sanctum::actingAs(User::factory()->create());
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
         $wallet = $this->account('Loan Payment Wallet', 'e_wallet');
         $wallet->forceFill(['current_balance' => 500000])->save();
         $walletMethod = $this->paymentMethod('e_wallet');
@@ -139,10 +140,43 @@ class LoanApiTest extends TestCase
         $this->assertSame('390000.0000', $wallet->fresh()->available_balance);
         $this->assertDatabaseHas('journal_entries', ['loan_payment_id' => $payment['id']]);
 
-        $this->deleteJson("/api/loans/{$loan['id']}/payments/{$payment['id']}")
-            ->assertNoContent();
+        $this->postJson("/api/loans/{$loan['id']}/payments/{$payment['id']}/void", [
+            'reason' => 'Duplicate loan payment entered by mistake.',
+        ])->assertOk()
+            ->assertJsonPath('status', 'voided')
+            ->assertJsonPath('voided_by', $user->id)
+            ->assertJsonPath('void_reason', 'Duplicate loan payment entered by mistake.')
+            ->assertJsonCount(2, 'journal_entries');
         $this->assertSame('500000.0000', $wallet->fresh()->current_balance);
         $this->assertSame('500000.0000', $wallet->fresh()->available_balance);
+        $this->assertDatabaseHas('loan_payments', [
+            'id' => $payment['id'],
+            'status' => 'voided',
+            'voided_by' => $user->id,
+        ]);
+        $this->assertDatabaseHas('journal_entries', [
+            'loan_payment_id' => $payment['id'],
+            'kind' => 'reversal',
+        ]);
+
+        $this->getJson("/api/loans/{$loan['id']}?as_of_date=2026-10-27")
+            ->assertOk()
+            ->assertJsonPath('status', 'active')
+            ->assertJsonPath('balance_due', '200000.0000')
+            ->assertJsonPath('installments.0.paid_amount', '0.0000')
+            ->assertJsonCount(0, 'payment_entries');
+
+        $this->getJson('/api/loan-payments?status=voided')
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $payment['id'])
+            ->assertJsonPath('summary.total_paid', '0.0000')
+            ->assertJsonPath('summary.posted_count', 0)
+            ->assertJsonPath('summary.voided_count', 1);
+
+        $this->postJson("/api/loans/{$loan['id']}/payments/{$payment['id']}/void", [
+            'reason' => 'Try to void again.',
+        ])->assertUnprocessable()->assertJsonValidationErrors('payment');
     }
 
     public function test_as_of_date_excludes_future_payments(): void
@@ -570,6 +604,7 @@ class LoanApiTest extends TestCase
 
         $payload = [
             'borrower_type' => 'bank',
+            'start_date' => '2026-11-01',
             'first_due_date' => '2026-11-22', 'currency' => 'PHP',
             'principal_amount' => 100000, 'total_interest' => 10000, 'term_months' => 10,
         ];

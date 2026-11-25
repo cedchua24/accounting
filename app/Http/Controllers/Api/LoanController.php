@@ -389,8 +389,72 @@ class LoanController extends Controller
     public function payments(Loan $loan)
     {
         return $loan->payments()
-            ->with('paymentMethod', 'financialAccount.institution', 'allocations.installment')
+            ->with('paymentMethod', 'financialAccount.institution', 'allocations.installment', 'voidedByUser')
             ->paginate();
+    }
+
+    public function paidPayments(Request $request)
+    {
+        $filters = $request->validate([
+            'loan_id' => ['nullable', 'integer', 'exists:loans,id'],
+            'payment_method_id' => ['nullable', 'integer', 'exists:payment_methods,id'],
+            'financial_account_id' => ['nullable', 'integer', 'exists:financial_accounts,id'],
+            'status' => ['nullable', Rule::in(['posted', 'voided'])],
+            'date_from' => ['nullable', 'date'],
+            'date_to' => ['nullable', 'date', 'after_or_equal:date_from'],
+            'search' => ['nullable', 'string', 'max:255'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+
+        $query = LoanPayment::query()
+            ->with([
+                'loan.financialInstitution', 'loan.userAccount', 'loan.counterparty',
+                'paymentMethod', 'financialAccount.institution', 'allocations.installment', 'voidedByUser',
+            ])
+            ->when($filters['loan_id'] ?? null, fn ($builder, $value) => $builder->where('loan_id', $value))
+            ->when($filters['payment_method_id'] ?? null, fn ($builder, $value) => $builder->where('payment_method_id', $value))
+            ->when($filters['financial_account_id'] ?? null, fn ($builder, $value) => $builder->where('financial_account_id', $value))
+            ->when($filters['status'] ?? null, fn ($builder, $value) => $builder->where('status', $value))
+            ->when($filters['date_from'] ?? null, fn ($builder, $value) => $builder->whereDate('payment_date', '>=', $value))
+            ->when($filters['date_to'] ?? null, fn ($builder, $value) => $builder->whereDate('payment_date', '<=', $value))
+            ->when($filters['search'] ?? null, fn ($builder, $value) => $builder->where(function ($search) use ($value) {
+                $search->where('reference', 'like', "%{$value}%")
+                    ->orWhere('notes', 'like', "%{$value}%")
+                    ->orWhereHas('loan', fn ($loan) => $loan
+                        ->where('number', 'like', "%{$value}%")
+                        ->orWhere('party_name', 'like', "%{$value}%")
+                        ->orWhereHas('financialInstitution', fn ($institution) => $institution->where('name', 'like', "%{$value}%"))
+                        ->orWhereHas('userAccount', fn ($account) => $account->where('name', 'like', "%{$value}%"))
+                        ->orWhereHas('counterparty', fn ($counterparty) => $counterparty->where('name', 'like', "%{$value}%")))
+                    ->orWhereHas('financialAccount', fn ($account) => $account->where('name', 'like', "%{$value}%"));
+            }));
+
+        $postedTotal = (clone $query)->where('status', 'posted')->sum('amount');
+        $postedCount = (clone $query)->where('status', 'posted')->count();
+        $voidedCount = (clone $query)->where('status', 'voided')->count();
+        $payments = $query->latest('payment_date')->latest('id')->paginate($filters['per_page'] ?? 20);
+
+        $optionPaymentIds = LoanPayment::query()->select('loan_id', 'payment_method_id', 'financial_account_id')->get();
+        $options = [
+            'loans' => Loan::query()->whereIn('id', $optionPaymentIds->pluck('loan_id')->unique())
+                ->with(['financialInstitution', 'userAccount', 'counterparty'])->latest('start_date')->get(),
+            'payment_methods' => PaymentMethod::query()
+                ->whereIn('id', $optionPaymentIds->pluck('payment_method_id')->filter()->unique())->orderBy('name')->get(),
+            'financial_accounts' => FinancialAccount::query()
+                ->whereIn('id', $optionPaymentIds->pluck('financial_account_id')->unique())
+                ->with('institution')->orderBy('name')->get(),
+        ];
+
+        return response()->json([
+            ...$payments->toArray(),
+            'summary' => [
+                'total_paid' => number_format((float) $postedTotal, 4, '.', ''),
+                'transaction_count' => $postedCount + $voidedCount,
+                'posted_count' => $postedCount,
+                'voided_count' => $voidedCount,
+            ],
+            'options' => $options,
+        ]);
     }
 
     public function paymentMethods(Loan $loan)
@@ -487,6 +551,18 @@ class LoanController extends Controller
             $request->validated(),
             $request->user()?->id,
         ), 201);
+    }
+
+    public function voidPayment(Request $request, Loan $loan, LoanPayment $loanPayment)
+    {
+        abort_unless((int) $loanPayment->loan_id === (int) $loan->id, 404);
+        $validated = $request->validate(['reason' => ['required', 'string', 'max:255']]);
+
+        return response()->json($this->loans->voidPayment(
+            $loanPayment,
+            $validated['reason'],
+            $request->user()?->id,
+        ));
     }
 
     public function destroyPayment(Loan $loan, LoanPayment $loanPayment)

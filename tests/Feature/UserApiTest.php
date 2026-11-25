@@ -6,6 +6,7 @@ use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -131,6 +132,88 @@ class UserApiTest extends TestCase
         ])->assertOk()->assertJsonPath('user.id', $user->id);
 
         $this->assertNotNull($user->fresh()->last_login_at);
+    }
+
+    public function test_baking_store_session_can_be_exchanged_for_a_linked_accounting_user(): void
+    {
+        config(['services.bakingstore.api_url' => 'http://bakingstore.test/api']);
+        Http::fake([
+            'http://bakingstore.test/api/user' => Http::response([
+                'id' => 73,
+                'name' => 'Linked Operator',
+                'email' => 'linked@example.test',
+                'status' => 0,
+            ]),
+        ]);
+        $user = User::factory()->create([
+            'email' => 'linked@example.test',
+            'is_active' => true,
+        ]);
+
+        $response = $this->withToken('12|valid-baking-store-token')
+            ->postJson('/api/integrations/bakingstore/session')
+            ->assertOk()
+            ->assertJsonPath('user.id', $user->id)
+            ->assertJsonStructure(['token', 'user']);
+
+        Http::assertSent(fn ($request) => $request->url() === 'http://bakingstore.test/api/user'
+            && $request->hasHeader('Authorization', 'Bearer 12|valid-baking-store-token'));
+        $this->assertDatabaseHas('personal_access_tokens', [
+            'tokenable_id' => $user->id,
+            'name' => 'bakingstore-frontend',
+        ]);
+        $this->assertNotNull($user->fresh()->last_login_at);
+
+        $this->withToken($response->json('token'))
+            ->postJson('/api/logout')
+            ->assertNoContent();
+    }
+
+    public function test_baking_store_session_exchange_rejects_invalid_session_and_provisions_unlinked_user(): void
+    {
+        config(['services.bakingstore.api_url' => 'http://bakingstore.test/api']);
+        Http::fake([
+            'http://bakingstore.test/api/user' => Http::sequence()
+                ->push([], 401)
+                ->push([
+                    'email' => 'not-linked@example.test',
+                    'status' => 0,
+                ]),
+        ]);
+
+        $this->withToken('invalid')->postJson('/api/integrations/bakingstore/session')
+            ->assertUnauthorized()
+            ->assertJsonPath('message', 'Your Baking Store session is no longer valid.');
+
+        $this->withToken('valid-but-unlinked')->postJson('/api/integrations/bakingstore/session')
+            ->assertOk()
+            ->assertJsonPath('user.email', 'not-linked@example.test')
+            ->assertJsonPath('user.role', User::ROLE_VIEWER);
+
+        $this->assertDatabaseHas('users', [
+            'email' => 'not-linked@example.test',
+            'role' => User::ROLE_VIEWER,
+            'is_active' => true,
+        ]);
+    }
+
+    public function test_baking_store_session_exchange_does_not_reactivate_disabled_accounting_user(): void
+    {
+        config(['services.bakingstore.api_url' => 'http://bakingstore.test/api']);
+        Http::fake([
+            'http://bakingstore.test/api/user' => Http::response([
+                'email' => 'disabled-link@example.test',
+                'status' => 0,
+            ]),
+        ]);
+        User::factory()->create([
+            'email' => 'disabled-link@example.test',
+            'is_active' => false,
+        ]);
+
+        $this->withToken('valid-disabled-link')->postJson('/api/integrations/bakingstore/session')
+            ->assertForbidden()
+            ->assertJsonPath('message', 'The linked Central Accounting user is inactive.');
     }
 
     public function test_inactive_user_cannot_login(): void

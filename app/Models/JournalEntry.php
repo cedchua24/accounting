@@ -48,6 +48,11 @@ class JournalEntry extends Model
         return $this->belongsTo(CustomerRefund::class);
     }
 
+    public function chequeSettlement()
+    {
+        return $this->hasOne(ChequeSettlement::class);
+    }
+
     public function lines()
     {
         return $this->hasMany(JournalLine::class);

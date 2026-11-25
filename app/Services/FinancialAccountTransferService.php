@@ -13,6 +13,15 @@ use Illuminate\Validation\ValidationException;
 
 class FinancialAccountTransferService
 {
+    public function createChequeDeposit(array $data, ?int $userId): FinancialAccountTransfer
+    {
+        $data['destination_type'] = 'internal';
+        $data['post'] = false;
+        $transfer = $this->create($data, $userId);
+
+        return $this->postTransfer($transfer, $userId, true);
+    }
+
     public function create(array $data, ?int $userId): FinancialAccountTransfer
     {
         return DB::transaction(function () use ($data, $userId) {
@@ -32,7 +41,12 @@ class FinancialAccountTransferService
 
     public function post(FinancialAccountTransfer $transfer, ?int $userId): FinancialAccountTransfer
     {
-        return DB::transaction(function () use ($transfer, $userId) {
+        return $this->postTransfer($transfer, $userId, false);
+    }
+
+    private function postTransfer(FinancialAccountTransfer $transfer, ?int $userId, bool $chequeDeposit): FinancialAccountTransfer
+    {
+        return DB::transaction(function () use ($transfer, $userId, $chequeDeposit) {
             $transfer = FinancialAccountTransfer::query()->lockForUpdate()->findOrFail($transfer->id);
             if ($transfer->status !== 'draft') {
                 throw ValidationException::withMessages(['status' => 'Only draft account transfers can be posted.']);
@@ -51,7 +65,7 @@ class FinancialAccountTransferService
             $this->assertTransferMethod($source, $transfer->transfer_method);
 
             if ($transfer->destination_type === 'internal') {
-                $this->assertAccount($destination, $transfer->currency, false);
+                $this->assertAccount($destination, $transfer->currency, false, $chequeDeposit);
             }
 
             $available = JournalLine::query()->where('chart_account_id', $source->chart_account_id)
@@ -133,10 +147,12 @@ class FinancialAccountTransferService
         });
     }
 
-    private function assertAccount(?FinancialAccount $account, string $currency, bool $source): void
+    private function assertAccount(?FinancialAccount $account, string $currency, bool $source, bool $chequeDeposit = false): void
     {
         $field = $source ? 'source_financial_account_id' : 'destination_financial_account_id';
-        $directionAllowed = $source ? $account?->usable_for_payments : $account?->usable_for_receipts;
+        $directionAllowed = $source
+            ? $account?->usable_for_payments
+            : ($chequeDeposit && $account?->kind === 'checking_account' ? true : $account?->usable_for_receipts);
         if (! $account || ! $account->is_active || $account->currency !== $currency
             || $account->kind === 'credit_card' || $account->chartAccount?->type !== 'asset' || ! $directionAllowed) {
             throw ValidationException::withMessages([$field => 'Select an active, direction-enabled asset account in the transfer currency.']);

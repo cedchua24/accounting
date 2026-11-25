@@ -23,6 +23,7 @@ class ExpenseLedgerController extends Controller
             'expense_category_id' => ['nullable', 'integer', 'exists:expense_categories,id'],
             'expense_item_id' => ['nullable', 'integer', 'exists:expense_items,id'],
             'chart_account_id' => ['nullable', 'integer', 'exists:chart_accounts,id'],
+            'financial_account_id' => ['nullable', 'integer', 'exists:financial_accounts,id'],
             'source_type' => ['nullable', 'string', 'max:60'],
             'approval_status' => ['nullable', Rule::in(['draft', 'pending', 'approved', 'rejected'])],
             'payment_status' => ['nullable', Rule::in(['unpaid', 'partially_paid', 'paid', 'cancelled', 'posted'])],
@@ -72,6 +73,9 @@ class ExpenseLedgerController extends Controller
             ->with([
                 'branch', 'payee', 'chartAccount', 'expenseItem.category.expenseType',
                 'creator', 'approver', 'payments.lines.paymentMethod',
+                'financialAccount.institution', 'paymentObligation',
+                'financialAccountAdjustment',
+                'cheque', 'chequeSettlement',
             ])
             ->when($filters['date_from'] ?? null, fn ($query, $date) => $query->whereDate('expense_date', '>=', $date))
             ->when($filters['date_to'] ?? null, fn ($query, $date) => $query->whereDate('expense_date', '<=', $date))
@@ -84,6 +88,7 @@ class ExpenseLedgerController extends Controller
             ))
             ->when($filters['expense_item_id'] ?? null, fn ($query, $id) => $query->where('expense_item_id', $id))
             ->when($filters['chart_account_id'] ?? null, fn ($query, $id) => $query->where('chart_account_id', $id))
+            ->when($filters['financial_account_id'] ?? null, fn ($query, $id) => $query->where('financial_account_id', $id))
             ->when($filters['approval_status'] ?? null, fn ($query, $status) => $query->where('approval_status', $status))
             ->when(
                 ($filters['payment_status'] ?? null) && $filters['payment_status'] !== 'posted',
@@ -103,7 +108,11 @@ class ExpenseLedgerController extends Controller
                         ->orWhere('name', 'like', "%{$search}%"))
                     ->orWhereHas('expenseItem', fn ($item) => $item
                         ->where('code', 'like', "%{$search}%")
-                        ->orWhere('name', 'like', "%{$search}%"));
+                        ->orWhere('name', 'like', "%{$search}%"))
+                    ->orWhereHas('financialAccount', fn ($account) => $account
+                        ->where('name', 'like', "%{$search}%")
+                        ->orWhere('account_number', 'like', "%{$search}%")
+                        ->orWhereHas('institution', fn ($institution) => $institution->where('name', 'like', "%{$search}%")));
             }))
             ->get()
             ->map(function (Expense $expense) {
@@ -139,16 +148,30 @@ class ExpenseLedgerController extends Controller
                     'branch_id' => $expense->branch_id,
                     'branch' => $expense->branch,
                     'payee' => $expense->payee,
+                    'payee_name' => $expense->payee?->name,
                     'approval_status' => $expense->approval_status,
                     'approved_at' => $expense->approved_at?->toISOString(),
                     'created_by' => $expense->creator,
+                    'created_by_name' => $expense->creator?->name ?? $expense->creator?->username,
                     'approved_by' => $expense->approver,
+                    'approved_by_name' => $expense->approver?->name ?? $expense->approver?->username,
                     'payment_status' => $expense->status,
                     'is_received' => (bool) $expense->is_received,
                     'source_type' => $sourceType,
                     'source_id' => $expense->source_id ?? $expense->legacy_id ?? $expense->id,
                     'system_generated' => (bool) $expense->system_generated,
                     'read_only' => (bool) $expense->system_generated,
+                    'financial_account_id' => $expense->financial_account_id,
+                    'financial_account' => $expense->financialAccount,
+                    'credit_card' => $expense->financialAccount,
+                    'payment_obligation_id' => $expense->payment_obligation_id,
+                    'statement' => $expense->paymentObligation,
+                    'financial_account_adjustment_id' => $expense->financial_account_adjustment_id,
+                    'adjustment' => $expense->financialAccountAdjustment,
+                    'cheque_id' => $expense->cheque_id,
+                    'cheque' => $expense->cheque,
+                    'cheque_settlement_id' => $expense->cheque_settlement_id,
+                    'cheque_settlement' => $expense->chequeSettlement,
                 ];
             });
     }
@@ -164,11 +187,13 @@ class ExpenseLedgerController extends Controller
             ->whereDoesntHave('entry.payment', fn ($payment) => $payment->whereNotNull('expense_id'))
             ->with([
                 'chartAccount', 'branch',
-                'entry.loanPayment.loan', 'entry.loanPayment.paymentMethod',
-                'entry.payment.lines.paymentMethod',
-                'entry.financialAccountAdjustment.paymentObligation',
+                'entry.loanPayment.loan.financialAccount.institution', 'entry.loanPayment.paymentMethod',
+                'entry.payment.lines.paymentMethod', 'entry.payment.lines.financialAccount.institution',
+                'entry.payment.offsetAccount.financialAccount.institution',
+                'entry.financialAccountAdjustment.paymentObligation', 'entry.financialAccountAdjustment.financialAccount.institution',
                 'entry.financialAccountAdjustment.adjustmentAccount',
                 'entry.financialAccountTransfer', 'entry.customerRefund',
+                'entry.chequeSettlement.financialAccount.institution',
             ])
             ->when($filters['date_from'] ?? null, fn ($query, $date) => $query->whereHas(
                 'entry', fn ($entry) => $entry->whereDate('entry_date', '>=', $date)
@@ -191,6 +216,7 @@ class ExpenseLedgerController extends Controller
         return $query->get()
             ->map(function (JournalLine $line) use ($filters, $itemsByChart) {
                 [$sourceType, $sourceId, $reference] = $this->journalSource($line);
+                $financialAccount = $this->journalFinancialAccount($line);
                 $item = $this->matchingItem($itemsByChart->get($line->chart_account_id, collect()), $sourceType, $line, $filters);
                 $category = $item?->category;
                 $type = $category?->expenseType;
@@ -224,16 +250,21 @@ class ExpenseLedgerController extends Controller
                     'branch_id' => $line->branch_id,
                     'branch' => $line->branch,
                     'payee' => null,
+                    'payee_name' => null,
                     'approval_status' => 'approved',
                     'approved_at' => $line->created_at?->toISOString(),
                     'created_by' => null,
+                    'created_by_name' => null,
                     'approved_by' => null,
+                    'approved_by_name' => null,
                     'payment_status' => 'posted',
                     'is_received' => true,
                     'source_type' => $sourceType,
                     'source_id' => $sourceId,
                     'system_generated' => true,
                     'read_only' => true,
+                    'financial_account_id' => $financialAccount?->id,
+                    'financial_account' => $financialAccount,
                     'journal_entry_id' => $line->journal_entry_id,
                 ];
             })
@@ -261,6 +292,7 @@ class ExpenseLedgerController extends Controller
                 ? 'LOAN_OVERDUE_INTEREST'
                 : 'LOAN_INTEREST',
             'credit_card_adjustment' => 'CREDIT_CARD_INTEREST',
+            'cheque_settlement' => 'CHEQUE_PENALTY',
             'bank_adjustment' => 'BANK_SERVICE_CHARGE',
             default => null,
         };
@@ -281,6 +313,9 @@ class ExpenseLedgerController extends Controller
                 $adjustment->reference,
             ];
         }
+        if ($settlement = $entry->chequeSettlement) {
+            return ['cheque_settlement', $settlement->id, $settlement->reference];
+        }
         if ($payment = $entry->payment) {
             return ['direct_expense', $payment->id, $payment->lines->first()?->reference];
         }
@@ -292,6 +327,17 @@ class ExpenseLedgerController extends Controller
         }
 
         return ['journal_expense', $entry->id, null];
+    }
+
+    private function journalFinancialAccount(JournalLine $line)
+    {
+        $entry = $line->entry;
+
+        return $entry->financialAccountAdjustment?->financialAccount
+            ?? $entry->chequeSettlement?->financialAccount
+            ?? $entry->loanPayment?->loan?->financialAccount
+            ?? $entry->payment?->offsetAccount?->financialAccount
+            ?? $entry->payment?->lines?->first()?->financialAccount;
     }
 
     private function matchesNormalizedFilters(array $row, array $filters): bool
@@ -316,6 +362,9 @@ class ExpenseLedgerController extends Controller
             return false;
         }
         if (($filters['expense_item_id'] ?? null) && (int) $row['expense_item_id'] !== (int) $filters['expense_item_id']) {
+            return false;
+        }
+        if (($filters['financial_account_id'] ?? null) && (int) ($row['financial_account_id'] ?? 0) !== (int) $filters['financial_account_id']) {
             return false;
         }
 

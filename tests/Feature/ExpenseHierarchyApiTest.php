@@ -33,6 +33,11 @@ class ExpenseHierarchyApiTest extends TestCase
 
         $this->getJson('/api/expense-setup')
             ->assertOk()
+            ->assertJsonPath('hierarchy.0.code', 'EXPENSE')
+            ->assertJsonPath('hierarchy.0.chart_of_account_name', 'Expenses')
+            ->assertJsonPath('hierarchy.0.expense_types.0.code', 'FINANCIAL_COSTS')
+            ->assertJsonPath('hierarchy.0.expense_types.0.categories.0.code', 'BANK_FEES')
+            ->assertJsonPath('hierarchy.0.expense_types.0.categories.0.items.0.code', 'BANK_SERVICE_CHARGE')
             ->assertJsonPath('data.0.code', 'FINANCIAL_COSTS')
             ->assertJsonPath('data.0.expense_type', 'Bank and Financing Costs')
             ->assertJsonFragment([
@@ -46,8 +51,45 @@ class ExpenseHierarchyApiTest extends TestCase
 
         $this->getJson('/api/expense-items/list?active=1&hidden=0')
             ->assertOk()
-            ->assertJsonCount(9)
+            ->assertJsonCount(11)
+            ->assertJsonFragment([
+                'system_key' => 'CHEQUE_FEE',
+                'expense_name' => 'Cheque Fee',
+            ])
+            ->assertJsonFragment([
+                'system_key' => 'CREDIT_CARD_PENALTY',
+                'expense_name' => 'Credit Card Penalty',
+            ])
             ->assertJsonFragment(['expense_code' => 'BANK_SERVICE_CHARGE']);
+
+        $this->getJson('/api/expense-categories/list?active=1')
+            ->assertOk()
+            ->assertJsonFragment([
+                'expense_category_code' => 'CHEQUE',
+                'expense_category_name' => 'Cheque Fees and Charges',
+            ]);
+    }
+
+    public function test_expense_setup_filters_each_level_of_the_dependent_hierarchy(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $item = ExpenseItem::where('system_key', 'CC_ANNUAL_FEE')->firstOrFail();
+        $category = $item->category;
+        $type = $category->expenseType;
+
+        $this->getJson('/api/expense-setup?'.http_build_query([
+            'chart_account_group_id' => $type->chart_account_group_id,
+            'expense_type_id' => $type->id,
+            'expense_category_id' => $category->id,
+            'expense_item_id' => $item->id,
+        ]))
+            ->assertOk()
+            ->assertJsonCount(1, 'hierarchy')
+            ->assertJsonCount(1, 'hierarchy.0.expense_types')
+            ->assertJsonCount(1, 'hierarchy.0.expense_types.0.categories')
+            ->assertJsonCount(1, 'hierarchy.0.expense_types.0.categories.0.items')
+            ->assertJsonPath('hierarchy.0.expense_types.0.categories.0.items.0.id', $item->id)
+            ->assertJsonPath('hierarchy.0.expense_types.0.categories.0.items.0.expense_name', 'Credit Card Annual Fee');
     }
 
     public function test_manual_expense_uses_selected_item_and_requires_approval_before_payment(): void

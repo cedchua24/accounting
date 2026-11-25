@@ -22,6 +22,7 @@ class CreditCardCycleTest extends TestCase
 
     public function test_card_charge_settles_the_po_and_creates_a_statement_that_can_be_paid_from_a_bank(): void
     {
+        $this->travelTo(new \DateTimeImmutable('2026-10-04 12:00:00'));
         Sanctum::actingAs(User::factory()->create());
         $branch = $this->branch();
         $payables = ChartAccount::create(['code' => '2001', 'name' => 'Accounts Payable', 'type' => 'liability']);
@@ -252,7 +253,7 @@ class CreditCardCycleTest extends TestCase
         ]);
     }
 
-    public function test_unapplied_card_overpayment_is_carried_into_a_future_statement(): void
+    public function test_unapplied_card_credit_waits_for_explicit_statement_settlement(): void
     {
         $user = User::factory()->create();
         Sanctum::actingAs($user);
@@ -294,6 +295,21 @@ class CreditCardCycleTest extends TestCase
 
         $statement = PaymentObligation::where('financial_account_id', $card->id)->firstOrFail();
         $this->assertSame('500.0000', $statement->total_amount);
+        $this->assertSame('0.0000', $statement->paid_amount);
+        $this->assertSame('500.0000', $statement->balance_due);
+        $this->assertDatabaseMissing('payment_allocations', [
+            'payment_id' => $credit->id, 'payment_obligation_id' => $statement->id,
+        ]);
+
+        $this->postJson("/api/credit-cards/{$card->id}/settle-from-balance", [
+            'payment_date' => '2026-11-01',
+            'statement_id' => $statement->id,
+            'amount' => 200,
+        ])->assertCreated()
+            ->assertJsonPath('deposit_balance_before', '200.0000')
+            ->assertJsonPath('deposit_balance_after', '0.0000');
+
+        $statement->refresh();
         $this->assertSame('200.0000', $statement->paid_amount);
         $this->assertSame('300.0000', $statement->balance_due);
         $this->assertSame('partially_paid', $statement->status);

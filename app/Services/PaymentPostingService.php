@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\Cheque;
 use App\Models\Payment;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -118,6 +119,9 @@ class PaymentPostingService
             ])->all());
 
             $payment->update(['status' => 'voided', 'voided_by' => $userId, 'voided_at' => now(), 'void_reason' => $reason]);
+            Cheque::where('payment_id', $payment->id)
+                ->whereIn('status', Cheque::OUTSTANDING_STATUSES)
+                ->update(['status' => 'cancelled', 'notes' => $reason]);
             $this->creditCardCycles->refreshForPayment($payment);
             $this->refreshDocumentStatus($payment);
             $this->refreshObligationStatuses($payment);
@@ -130,6 +134,7 @@ class PaymentPostingService
     {
         if ($payment->type === 'customer' && $payment->salesInvoice) {
             $this->customerRefunds->refreshInvoiceStatus($payment->salesInvoice);
+
             return;
         }
 

@@ -19,6 +19,51 @@ class FinancialAccountManagementApiTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_account_name_stores_only_the_product_name_without_the_institution_prefix(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $institution = FinancialInstitution::create(['code' => 'BDO', 'name' => 'BDO']);
+
+        $response = $this->postJson('/api/financial-accounts', [
+            'is_company_wide' => true,
+            'financial_institution_id' => $institution->id,
+            'kind' => 'checking_account',
+            'name' => 'BDO - BDO Checking Account',
+            'account_number' => '12345794',
+            'currency' => 'PHP',
+        ])->assertCreated()
+            ->assertJsonPath('name', 'Checking Account')
+            ->assertJsonPath('institution.name', 'BDO');
+
+        $this->assertDatabaseHas('financial_accounts', [
+            'id' => $response->json('id'),
+            'name' => 'Checking Account',
+            'financial_institution_id' => $institution->id,
+        ]);
+    }
+
+    public function test_account_name_uses_a_clear_kind_fallback_when_it_only_repeats_the_institution(): void
+    {
+        $institution = FinancialInstitution::create(['code' => 'UNIONBANK', 'name' => 'UnionBank']);
+        $ledger = ChartAccount::create([
+            'code' => 'UNIONBANK-CARD',
+            'name' => 'UnionBank card payable',
+            'type' => 'liability',
+        ]);
+
+        $account = FinancialAccount::create([
+            'is_company_wide' => true,
+            'financial_institution_id' => $institution->id,
+            'chart_account_id' => $ledger->id,
+            'kind' => 'credit_card',
+            'name' => 'UnionBank - UNIONBANK',
+            'currency' => 'PHP',
+            'credit_limit' => 50000,
+        ]);
+
+        $this->assertSame('Credit Card', $account->name);
+    }
+
     public function test_employee_can_edit_one_account_detail_without_resending_initialization_data(): void
     {
         Sanctum::actingAs(User::factory()->create());
@@ -264,6 +309,59 @@ class FinancialAccountManagementApiTest extends TestCase
             ->assertJsonCount(3, 'outgoing')
             ->assertJsonCount(0, 'bidirectional')
             ->assertJsonCount(4, 'all');
+    }
+
+    public function test_purchase_order_account_list_includes_an_assigned_credit_card_for_its_branch(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $allowedBranch = $this->createBranch('PO1', 'Purchase Order Branch');
+        $otherBranch = $this->createBranch('PO2', 'Other Branch');
+        $cardLedger = ChartAccount::create([
+            'code' => 'PO-CARD',
+            'name' => 'Purchase Order Card Payable',
+            'type' => 'liability',
+        ]);
+        $card = FinancialAccount::create([
+            'is_company_wide' => false,
+            'chart_account_id' => $cardLedger->id,
+            'kind' => 'credit_card',
+            'name' => 'Branch Purchase Card',
+            'currency' => 'PHP',
+            'credit_limit' => 400000,
+            'statement_day' => 3,
+            'due_day' => 26,
+            'usable_for_receipts' => false,
+            'usable_for_payments' => false,
+            'is_active' => true,
+        ]);
+        $card->accessibleBranches()->attach($allowedBranch);
+        $card->applications()->create([
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'source' => 'manual',
+        ]);
+
+        $query = http_build_query([
+            'branch_id' => $allowedBranch->id,
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'payments' => 1,
+            'active' => 1,
+        ]);
+        $this->getJson('/api/financial-accounts?'.$query)
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $card->id)
+            ->assertJsonPath('data.0.usable_for_payments', false)
+            ->assertJsonPath('data.0.available_credit', '400000.0000');
+
+        $otherBranchQuery = http_build_query([
+            'branch_id' => $otherBranch->id,
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'payments' => 1,
+            'active' => 1,
+        ]);
+        $this->getJson('/api/financial-accounts?'.$otherBranchQuery)
+            ->assertOk()
+            ->assertJsonCount(0, 'data');
     }
 
     public function test_financial_account_rejects_a_manually_selected_ledger(): void

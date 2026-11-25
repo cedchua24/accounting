@@ -15,9 +15,11 @@ class StoreIntegratedExpenseRequest extends FormRequest
     {
         return [
             'source' => ['required', 'string', 'max:50'],
+            'master_source' => ['nullable', 'string', 'max:50'],
             'external_branch_id' => ['required', 'integer', 'min:1'],
             'branch_name' => ['required', 'string', 'max:255'],
             'external_expense_id' => ['required', 'integer', 'min:1'],
+            'external_expense_item_id' => ['nullable', 'integer', 'min:1'],
             'external_chart_account_id' => ['required', 'integer', 'min:1'],
             'chart_account_name' => ['required', 'string', 'max:255'],
             'expense_name' => ['required', 'string', 'max:255'],

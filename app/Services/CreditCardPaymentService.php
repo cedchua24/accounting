@@ -2,6 +2,8 @@
 
 namespace App\Services;
 
+use App\Models\Expense;
+use App\Models\ExpenseItem;
 use App\Models\FinancialAccount;
 use App\Models\Payment;
 use App\Models\PaymentMethod;
@@ -12,7 +14,211 @@ use Illuminate\Validation\ValidationException;
 
 class CreditCardPaymentService
 {
-    public function __construct(private PaymentPostingService $postingService) {}
+    public function __construct(
+        private PaymentPostingService $postingService,
+        private FinancialAccountAdjustmentService $adjustmentService,
+        private CreditCardDepositBalanceService $depositBalances,
+    ) {}
+
+    public function deposit(FinancialAccount $creditCard, array $data, ?int $userId): array
+    {
+        return DB::transaction(function () use ($creditCard, $data, $userId) {
+            $creditCard = FinancialAccount::query()->with('chartAccount')->lockForUpdate()->findOrFail($creditCard->id);
+            $fundingAccount = FinancialAccount::query()->with('chartAccount')->lockForUpdate()->findOrFail($data['funding_account_id']);
+            $method = PaymentMethod::query()->lockForUpdate()->findOrFail($data['payment_method_id']);
+            $this->assertSelection($creditCard, $fundingAccount, $method, $data);
+            $this->assertFundingBalance($fundingAccount, (string) $data['amount']);
+            $amount = bcadd((string) $data['amount'], '0', 4);
+
+            $payment = Payment::create([
+                'number' => 'PAY-'.Str::upper((string) Str::ulid()),
+                'branch_id' => $data['branch_id'] ?? null,
+                'type' => 'chart_account',
+                'direction' => 'outflow',
+                'offset_account_id' => $creditCard->chart_account_id,
+                'payment_date' => $data['payment_date'],
+                'currency' => $creditCard->currency,
+                'amount' => $amount,
+                'idempotency_key' => $data['idempotency_key'] ?? null,
+                'memo' => $data['memo'] ?? 'Credit card balance deposit for '.$creditCard->name,
+                'created_by' => $userId,
+            ]);
+            $payment->lines()->create([
+                'financial_account_id' => $fundingAccount->id,
+                'payment_method_id' => $method->id,
+                'amount' => $amount,
+                'reference' => $data['reference'] ?? null,
+            ]);
+            $payment = $this->postingService->post($payment, $userId);
+
+            return [
+                'payment_mode' => 'deposit',
+                'amount' => $amount,
+                'allocated_amount' => '0.0000',
+                'unapplied_credit_amount' => $amount,
+                'payment' => $payment,
+            ];
+        });
+    }
+
+    public function settleFromBalance(FinancialAccount $creditCard, array $data, ?int $userId): array
+    {
+        return DB::transaction(function () use ($creditCard, $data, $userId) {
+            $creditCard = FinancialAccount::query()->with('chartAccount')->lockForUpdate()->findOrFail($creditCard->id);
+            if ($creditCard->kind !== 'credit_card' || ! $creditCard->is_active) {
+                throw ValidationException::withMessages(['credit_card' => 'Select an active credit-card account.']);
+            }
+
+            $statementQuery = PaymentObligation::query()
+                ->where('type', 'credit_card_statement')
+                ->where('financial_account_id', $creditCard->id)
+                ->whereNotIn('status', ['paid', 'voided'])
+                ->orderBy('due_date')->orderBy('id');
+            if ($data['statement_id'] ?? null) {
+                $statementQuery->whereKey($data['statement_id']);
+            }
+            $statements = $statementQuery->lockForUpdate()->get();
+            if ($statements->isEmpty()) {
+                throw ValidationException::withMessages(['statement_id' => 'This card has no unpaid statement to settle.']);
+            }
+
+            $expenseAdjustment = null;
+            $linkedExpense = null;
+            $additionalExpense = bcadd((string) ($data['additional_expense_amount'] ?? 0), '0', 4);
+            if (bccomp($additionalExpense, '0.0000', 4) === 1) {
+                if (empty($data['statement_id'])) {
+                    throw ValidationException::withMessages([
+                        'statement_id' => 'Select the statement that received the additional interest or penalty.',
+                    ]);
+                }
+
+                /** @var PaymentObligation|null $expenseStatement */
+                $expenseStatement = $statements->firstWhere('id', (int) $data['statement_id']);
+                if (! $expenseStatement) {
+                    throw ValidationException::withMessages([
+                        'statement_id' => 'Select an unpaid statement belonging to this credit card.',
+                    ]);
+                }
+
+                $expenseItem = ExpenseItem::query()
+                    ->with('category.expenseType', 'chartAccount')
+                    ->where('is_active', true)
+                    ->where('is_hidden', false)
+                    ->findOrFail($data['expense_item_id']);
+                if ($expenseItem->category?->code !== 'CREDIT_CARD_FEES'
+                    || ! $expenseItem->chartAccount?->is_active
+                    || ! $expenseItem->chartAccount?->is_postable
+                    || $expenseItem->chartAccount?->type !== 'expense') {
+                    throw ValidationException::withMessages([
+                        'expense_item_id' => 'Select an active expense from Credit Card Interest and Fees.',
+                    ]);
+                }
+                $branchId = $expenseStatement->branch_id ?? $creditCard->owner_branch_id;
+
+                $actualAmountDue = bcadd($this->statementBalance($expenseStatement), $additionalExpense, 4);
+                $expenseAdjustment = $this->adjustmentService->createCreditCardAdjustment($creditCard, [
+                    'payment_obligation_id' => $expenseStatement->id,
+                    'adjustment_account_id' => $expenseItem->chart_account_id,
+                    'actual_amount_due' => $actualAmountDue,
+                    'adjustment_date' => $data['payment_date'],
+                    'reference' => $data['expense_reference'] ?? null,
+                    'reason' => $data['expense_reason'] ?? 'Interest or penalty included in credit-card payment',
+                ], $userId);
+
+                $linkedExpense = Expense::create([
+                    'branch_id' => $branchId,
+                    'number' => 'EXP-CC-'.Str::upper((string) Str::ulid()),
+                    'chart_account_id' => $expenseItem->chart_account_id,
+                    'expense_item_id' => $expenseItem->id,
+                    'financial_account_id' => $creditCard->id,
+                    'payment_obligation_id' => $expenseStatement->id,
+                    'financial_account_adjustment_id' => $expenseAdjustment->id,
+                    'expense_date' => $data['payment_date'],
+                    'currency' => $creditCard->currency,
+                    'amount' => $additionalExpense,
+                    'status' => 'paid',
+                    'description' => $data['expense_reason'] ?? 'Interest or penalty included in credit-card payment',
+                    'reference' => $data['expense_reference'] ?? $expenseStatement->number,
+                    'approval_status' => 'approved',
+                    'approved_by' => $userId,
+                    'approved_at' => now(),
+                    'is_received' => true,
+                    'received_date' => $data['payment_date'],
+                    'source_type' => 'credit_card_adjustment',
+                    'source_id' => $expenseAdjustment->id,
+                    'system_generated' => true,
+                    'created_by' => $userId,
+                ]);
+
+                $statements = $statements->map->fresh();
+            }
+
+            $amountDue = $statements->reduce(
+                fn (string $total, PaymentObligation $statement) => bcadd($total, $this->statementBalance($statement), 4),
+                '0.0000'
+            );
+            $amount = bcadd((string) ($data['amount'] ?? $amountDue), '0', 4);
+            if (bccomp($amount, $amountDue, 4) === 1) {
+                throw ValidationException::withMessages(['amount' => "The settlement exceeds the amount due of {$creditCard->currency} {$amountDue}."]);
+            }
+
+            $depositSummary = $this->depositBalances->summary($creditCard, true);
+            $deposits = $depositSummary['payments'];
+            $depositBalance = $depositSummary['deposit_balance'];
+            if (bccomp($depositBalance, $amount, 4) === -1) {
+                $shortfall = bcsub($amount, $depositBalance, 4);
+                throw ValidationException::withMessages([
+                    'amount' => "Deposit {$creditCard->currency} {$shortfall} more before paying this due. Available deposit balance: {$creditCard->currency} {$depositBalance}.",
+                ]);
+            }
+
+            $remaining = $amount;
+            $allocations = [];
+            foreach ($statements as $statement) {
+                $statementRemaining = $this->statementBalance($statement);
+                foreach ($deposits as $payment) {
+                    if (bccomp($remaining, '0.0000', 4) !== 1 || bccomp($statementRemaining, '0.0000', 4) !== 1) {
+                        break;
+                    }
+                    $alreadyAllocated = (string) $payment->allocations()->sum('amount');
+                    $paymentRemaining = bcsub((string) $payment->amount, $alreadyAllocated, 4);
+                    if (bccomp($paymentRemaining, '0.0000', 4) !== 1) {
+                        continue;
+                    }
+                    $allocated = $this->minimum($remaining, $statementRemaining, $paymentRemaining);
+                    $allocation = $payment->allocations()->firstOrNew(['payment_obligation_id' => $statement->id]);
+                    $allocation->amount = bcadd((string) ($allocation->amount ?? 0), $allocated, 4);
+                    $allocation->save();
+                    $allocations[] = ['payment_id' => $payment->id, 'statement_id' => $statement->id, 'amount' => $allocated];
+                    $remaining = bcsub($remaining, $allocated, 4);
+                    $statementRemaining = bcsub($statementRemaining, $allocated, 4);
+                }
+
+                $newBalance = $this->statementBalance($statement->fresh());
+                $statement->update(['status' => bccomp($newBalance, '0.0000', 4) === 1 ? 'partially_paid' : 'paid']);
+            }
+
+            return [
+                'payment_mode' => bccomp($amount, $amountDue, 4) === 0 ? 'exact' : 'partial',
+                'amount' => $amount,
+                'amount_due_before' => $amountDue,
+                'amount_due_after' => bcsub($amountDue, $amount, 4),
+                'deposit_balance_before' => $depositBalance,
+                'deposit_balance_after' => bcsub($depositBalance, $amount, 4),
+                'payment_date' => $data['payment_date'],
+                'allocations' => $allocations,
+                'additional_expense_amount' => $additionalExpense,
+                'expense_adjustment' => $expenseAdjustment,
+                'expense' => $linkedExpense?->load(
+                    'expenseItem.category.expenseType',
+                    'chartAccount',
+                    'financialAccount.institution',
+                    'paymentObligation',
+                    'financialAccountAdjustment'
+                ),
+            ];
+        });
+    }
 
     public function pay(FinancialAccount $creditCard, array $data, ?int $userId): array
     {
@@ -142,14 +348,15 @@ class CreditCardPaymentService
         if ($creditCard->kind !== 'credit_card' || ! $creditCard->is_active) {
             throw ValidationException::withMessages(['credit_card' => 'Select an active credit-card account.']);
         }
-        if (! $creditCard->isAvailableToBranch((int) $data['branch_id'])) {
+        $branchId = isset($data['branch_id']) ? (int) $data['branch_id'] : null;
+        if ($branchId && ! $creditCard->isAvailableToBranch($branchId)) {
             throw ValidationException::withMessages(['branch_id' => 'This credit card is not available to the selected branch.']);
         }
 
         if (! $fundingAccount->is_active
             || ! $fundingAccount->usable_for_payments
             || $fundingAccount->currency !== $creditCard->currency
-            || ! $fundingAccount->isAvailableToBranch((int) $data['branch_id'])
+            || ($branchId && ! $fundingAccount->isAvailableToBranch($branchId))
             || $fundingAccount->chartAccount?->type !== 'asset'
             || ! in_array($fundingAccount->kind, ['cash', 'bank_account', 'checking_account', 'e_wallet'], true)) {
             throw ValidationException::withMessages([
@@ -191,5 +398,10 @@ class CreditCardPaymentService
         $balance = bcsub($total, $paid, 4);
 
         return bccomp($balance, '0.0000', 4) === 1 ? $balance : '0.0000';
+    }
+
+    private function minimum(string ...$amounts): string
+    {
+        return array_reduce($amounts, fn (?string $minimum, string $amount) => $minimum === null || bccomp($amount, $minimum, 4) === -1 ? $amount : $minimum);
     }
 }

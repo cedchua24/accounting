@@ -62,6 +62,11 @@ class PaymentObligation extends Model
         return $this->hasMany(FinancialAccountAdjustment::class);
     }
 
+    public function linkedExpenses()
+    {
+        return $this->hasMany(Expense::class);
+    }
+
     public function getPaidAmountAttribute(): string
     {
         $paid = $this->allocations()->whereHas('payment', fn ($query) => $query->where('status', 'posted'))->sum('amount');

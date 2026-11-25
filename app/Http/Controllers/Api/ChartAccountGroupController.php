@@ -7,6 +7,7 @@ use App\Http\Requests\StoreChartAccountGroupRequest;
 use App\Models\ChartAccountGroup;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 
 class ChartAccountGroupController extends Controller
 {
@@ -80,10 +81,15 @@ class ChartAccountGroupController extends Controller
 
     private function data(ChartAccountGroup $group): array
     {
+        $imported = filled($group->legacy_source) && filled($group->legacy_id);
+
         return [
             ...$group->toArray(),
             'chart_of_account_code' => $group->code,
             'chart_of_account_name' => $group->name,
+            'source_code' => $imported ? (string) $group->legacy_id : $group->code,
+            'source_name' => $imported ? Str::upper($group->name) : $group->name,
+            'internal_code' => $group->code,
             'status' => $group->is_active ? 0 : 1,
         ];
     }

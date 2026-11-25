@@ -171,6 +171,9 @@ class FinancialAccountAdjustmentService
                 'status' => 'voided', 'voided_by' => $userId,
                 'voided_at' => now(), 'void_reason' => $reason,
             ]);
+            $adjustment->linkedExpense()->update([
+                'status' => 'cancelled',
+            ]);
             if ($obligation) {
                 $obligation->update([
                     'adjustment_amount' => bcsub((string) $obligation->adjustment_amount, (string) $adjustment->adjustment_amount, 4),
@@ -221,6 +224,7 @@ class FinancialAccountAdjustmentService
         return [
             'financialAccount.institution', 'financialAccount.chartAccount',
             'adjustmentAccount', 'paymentObligation', 'journalEntries.lines.chartAccount',
+            'linkedExpense.expenseItem.category.expenseType',
             'createdBy', 'postedBy', 'voidedBy',
         ];
     }

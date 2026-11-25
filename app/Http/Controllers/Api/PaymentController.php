@@ -6,9 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StorePaymentRequest;
 use App\Models\Payment;
 use App\Services\PaymentPostingService;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
 
 class PaymentController extends Controller
 {
@@ -16,11 +18,82 @@ class PaymentController extends Controller
 
     public function index(Request $request)
     {
-        return Payment::with('branch', 'lines.financialAccount.institution', 'lines.financialAccount.ownerBranch', 'lines.paymentMethod', 'refunds', 'counterparty', 'salesInvoice', 'offsetAccount')
-            ->when($request->branch_id, fn ($q, $branch) => $q->where('branch_id', $branch))
-            ->when($request->type, fn ($q, $type) => $q->where('type', $type))
-            ->when($request->status, fn ($q, $status) => $q->where('status', $status))
-            ->latest('payment_date')->latest('id')->paginate();
+        $filters = $request->validate([
+            'branch_id' => ['nullable', 'integer', 'exists:branches,id'],
+            'type' => ['nullable', 'string'],
+            'direction' => ['nullable', Rule::in(['inflow', 'outflow'])],
+            'status' => ['nullable', Rule::in(['draft', 'review', 'posted', 'voided'])],
+            'active' => ['nullable', 'boolean'],
+            'search' => ['nullable', 'string', 'max:100'],
+            'day_from' => ['nullable', 'date_format:Y-m-d'],
+            'day_to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:day_from'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+        $dayFrom = $filters['day_from'] ?? $filters['day_to'] ?? now()->toDateString();
+        $dayTo = $filters['day_to'] ?? $dayFrom;
+
+        $query = Payment::query()
+            ->whereHas('lines')
+            ->whereDate('payment_date', '>=', $dayFrom)
+            ->whereDate('payment_date', '<=', $dayTo)
+            ->when($filters['branch_id'] ?? null, fn (Builder $builder, int $branchId) => $builder->where('branch_id', $branchId))
+            ->when($filters['type'] ?? null, fn (Builder $builder, string $type) => $builder->where('type', $type))
+            ->when($filters['direction'] ?? null, fn (Builder $builder, string $direction) => $builder->where('direction', $direction))
+            ->when($request->boolean('active'), fn (Builder $builder) => $builder->whereIn('status', ['draft', 'posted']))
+            ->when(trim((string) ($filters['search'] ?? '')), function (Builder $builder, string $search) {
+                $term = '%'.$search.'%';
+                $builder->where(function (Builder $matches) use ($term) {
+                    $matches->where('number', 'like', $term)
+                        ->orWhere('memo', 'like', $term)
+                        ->orWhereHas('branch', fn (Builder $branch) => $branch->where('name', 'like', $term)->orWhere('code', 'like', $term))
+                        ->orWhereHas('counterparty', fn (Builder $counterparty) => $counterparty->where('name', 'like', $term)->orWhere('code', 'like', $term))
+                        ->orWhereHas('purchaseOrder', fn (Builder $order) => $order->where('number', 'like', $term))
+                        ->orWhereHas('expense', fn (Builder $expense) => $expense->where('number', 'like', $term))
+                        ->orWhereHas('lines', fn (Builder $lines) => $lines
+                            ->where('reference', 'like', $term)
+                            ->orWhereHas('financialAccount', fn (Builder $account) => $account->where('name', 'like', $term))
+                            ->orWhereHas('paymentMethod', fn (Builder $method) => $method->where('name', 'like', $term)));
+                });
+            });
+
+        $summaryQuery = clone $query;
+        $totalVolume = (float) (clone $summaryQuery)->sum('amount');
+        $cardChargeVolume = (float) (clone $summaryQuery)
+            ->whereHas('lines.paymentMethod', fn (Builder $method) => $method->where('type', 'credit_card'))
+            ->sum('amount');
+        $chequeVolume = (float) (clone $summaryQuery)
+            ->whereHas('lines.paymentMethod', fn (Builder $method) => $method->where('type', 'cheque'))
+            ->sum('amount');
+        $cardSettlementVolume = (float) (clone $summaryQuery)
+            ->where(function (Builder $settlements) {
+                $settlements->whereHas('allocations.obligation', fn (Builder $obligation) => $obligation->where('type', 'credit_card_statement'))
+                    ->orWhere('memo', 'like', 'Credit card payment for %');
+            })
+            ->sum('amount');
+        $summary = [
+            'total_volume' => number_format($totalVolume, 4, '.', ''),
+            'transaction_count' => (clone $summaryQuery)->count(),
+            'needs_review_count' => (clone $summaryQuery)->where('status', 'draft')->count(),
+            'posted_count' => (clone $summaryQuery)->where('status', 'posted')->count(),
+            'card_charge_volume' => number_format($cardChargeVolume, 4, '.', ''),
+            'card_settlement_volume' => number_format($cardSettlementVolume, 4, '.', ''),
+            'cheque_volume' => number_format($chequeVolume, 4, '.', ''),
+            'cash_payment_volume' => number_format(max(0, $totalVolume - $cardChargeVolume - $cardSettlementVolume - $chequeVolume), 4, '.', ''),
+        ];
+
+        $status = ($filters['status'] ?? null) === 'review' ? 'draft' : ($filters['status'] ?? null);
+        $payments = $query
+            ->when($status, fn (Builder $builder, string $value) => $builder->where('status', $value))
+            ->with('branch', 'lines.financialAccount.institution', 'lines.financialAccount.ownerBranch', 'lines.paymentMethod', 'allocations.obligation', 'refunds', 'counterparty', 'salesInvoice', 'purchaseOrder', 'expense', 'offsetAccount')
+            ->latest('payment_date')
+            ->latest('id')
+            ->paginate($filters['per_page'] ?? 15);
+
+        return response()->json([
+            ...$payments->toArray(),
+            'summary' => $summary,
+            'period' => ['day_from' => $dayFrom, 'day_to' => $dayTo],
+        ]);
     }
 
     /**

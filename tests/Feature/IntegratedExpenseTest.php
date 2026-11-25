@@ -3,6 +3,9 @@
 namespace Tests\Feature;
 
 use App\Models\ChartAccount;
+use App\Models\ExpenseCategory;
+use App\Models\ExpenseItem;
+use App\Models\ExpenseType;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
 use App\Models\PaymentMethod;
@@ -15,6 +18,48 @@ use Tests\TestCase;
 class IntegratedExpenseTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_branch_expense_uses_the_imported_expense_item_chart_account(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $ledger = ChartAccount::create([
+            'code' => 'BANK-FEES', 'name' => 'Bank Fees', 'type' => 'expense',
+            'legacy_source' => 'bakingstore.expenses_category_v2', 'legacy_id' => 10,
+        ]);
+        $type = ExpenseType::create(['code' => '1', 'name' => 'Operating Expense']);
+        $category = ExpenseCategory::create([
+            'expense_type_id' => $type->id, 'chart_account_id' => $ledger->id,
+            'code' => '11', 'name' => 'Bank and Financing Costs',
+        ]);
+        $item = ExpenseItem::create([
+            'expense_category_id' => $category->id, 'chart_account_id' => $ledger->id,
+            'code' => '01', 'name' => 'Bank Service Fee',
+            'legacy_source' => 'bakingstore.expenses_v2', 'legacy_id' => 100,
+        ]);
+
+        $this->postJson('/api/integrations/expenses', [
+            'source' => 'bakingstore-branch-1',
+            'master_source' => 'bakingstore',
+            'external_branch_id' => 5,
+            'branch_name' => 'MDR Commonwealth',
+            'external_expense_id' => 812,
+            'external_expense_item_id' => 100,
+            'external_chart_account_id' => 6,
+            'chart_account_name' => 'EXPENSES',
+            'expense_name' => 'Bank Service Fee',
+            'expense_date' => '2026-11-17',
+            'amount' => 125,
+            'currency' => 'PHP',
+            'record_payment' => false,
+        ])->assertCreated()
+            ->assertJsonPath('expense.expense_item_id', $item->id)
+            ->assertJsonPath('expense.chart_account_id', $ledger->id);
+
+        $this->assertDatabaseMissing('chart_accounts', [
+            'legacy_source' => 'bakingstore.chart_of_accounts',
+            'legacy_id' => 6,
+        ]);
+    }
 
     public function test_branch_expense_and_its_payment_are_recorded_centrally(): void
     {
