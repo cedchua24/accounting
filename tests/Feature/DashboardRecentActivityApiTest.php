@@ -114,6 +114,56 @@ class DashboardRecentActivityApiTest extends TestCase
             ->assertJsonPath('data.1.meta', 'Main · PAY-9');
     }
 
+    public function test_it_labels_credit_card_purchases_as_charges_instead_of_cash_payments(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$branch, $offset] = $this->accountingReferences();
+        $card = $this->financialAccount('BDO Visa', 'credit_card', '2100');
+        $method = PaymentMethod::create([
+            'code' => 'CARD', 'name' => 'Credit card', 'type' => 'credit_card',
+        ]);
+
+        $charge = $this->payment(
+            $branch, $offset, 'CARD-CHARGE', 'purchase_order', 'outflow', '2026-10-11', 17424, '2026-10-11 11:00:00'
+        );
+        $charge->lines()->create([
+            'financial_account_id' => $card->id,
+            'payment_method_id' => $method->id,
+            'amount' => 17424,
+        ]);
+
+        $this->getJson('/api/dashboard/recent-activity?day_from=2026-10-11&day_to=2026-10-11&as_of=2026-10-11')
+            ->assertOk()
+            ->assertJsonPath('data.0.type', 'card')
+            ->assertJsonPath('data.0.title', 'Supplier card charge')
+            ->assertJsonPath('data.0.amount', '17424.0000');
+    }
+
+    public function test_it_labels_cheque_purchases_as_issued_instead_of_cash_payments(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$branch, $offset] = $this->accountingReferences();
+        $checking = $this->financialAccount('BDO Checking', 'checking_account', '1040');
+        $method = PaymentMethod::create([
+            'code' => 'CHEQUE', 'name' => 'Cheque', 'type' => 'cheque',
+        ]);
+
+        $cheque = $this->payment(
+            $branch, $offset, 'CHEQUE-ISSUED', 'purchase_order', 'outflow', '2026-10-11', 5000, '2026-10-11 11:30:00'
+        );
+        $cheque->lines()->create([
+            'financial_account_id' => $checking->id,
+            'payment_method_id' => $method->id,
+            'amount' => 5000,
+        ]);
+
+        $this->getJson('/api/dashboard/recent-activity?day_from=2026-10-11&day_to=2026-10-11&as_of=2026-10-11')
+            ->assertOk()
+            ->assertJsonPath('data.0.type', 'cheque')
+            ->assertJsonPath('data.0.title', 'Supplier cheque issued')
+            ->assertJsonPath('data.0.amount', '5000.0000');
+    }
+
     public function test_it_validates_filters_and_requires_authentication(): void
     {
         Sanctum::actingAs(User::factory()->create());

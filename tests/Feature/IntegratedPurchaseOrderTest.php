@@ -25,6 +25,7 @@ class IntegratedPurchaseOrderTest extends TestCase
             'chart_account_id' => $cashLedger->id, 'is_company_wide' => true,
             'usable_for_receipts' => true, 'usable_for_payments' => true,
         ]);
+        $account->forceFill(['current_balance' => 5000])->save();
         $account->applications()->create([
             'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
             'source' => 'manual',
@@ -142,6 +143,7 @@ class IntegratedPurchaseOrderTest extends TestCase
             'is_company_wide' => true,
             'usable_for_payments' => true,
         ]);
+        $checking->forceFill(['current_balance' => 10000])->save();
         $checking->applications()->create([
             'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
             'source' => 'manual',
@@ -195,5 +197,47 @@ class IntegratedPurchaseOrderTest extends TestCase
             'payment_id' => $paymentId,
             'status' => 'cancelled',
         ]);
+    }
+
+    public function test_supplier_payment_rejects_an_account_without_available_balance(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $cashLedger = ChartAccount::create(['code' => '1009', 'name' => 'Empty Supplier Cash', 'type' => 'asset']);
+        $account = FinancialAccount::create([
+            'name' => 'Empty Cash Account',
+            'kind' => 'cash',
+            'currency' => 'PHP',
+            'chart_account_id' => $cashLedger->id,
+            'is_company_wide' => true,
+            'usable_for_receipts' => true,
+            'usable_for_payments' => true,
+            'current_balance' => 0,
+        ]);
+        $account->applications()->create([
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'source' => 'manual',
+        ]);
+        $method = PaymentMethod::create(['code' => 'CASH-EMPTY', 'name' => 'Cash', 'type' => 'cash']);
+
+        $this->postJson('/api/integrations/purchase-order/payments', [
+            'source' => 'bakingstore-branch-1',
+            'external_branch_id' => 2,
+            'branch_name' => 'MDR Commonwealth',
+            'external_supplier_id' => 18,
+            'supplier_name' => 'AMAX',
+            'external_order_id' => 3016,
+            'order_date' => '2026-11-26',
+            'order_total' => 1000,
+            'financial_account_id' => $account->id,
+            'payment_method_id' => $method->id,
+            'payment_date' => '2026-11-26',
+            'amount' => 1000,
+            'currency' => 'PHP',
+            'installment_count' => 1,
+            'idempotency_key' => (string) Str::uuid(),
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('financial_account_id');
+
+        $this->assertDatabaseCount('payments', 0);
     }
 }

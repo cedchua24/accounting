@@ -64,13 +64,14 @@ class IntegratedPurchaseOrderService
                 'description' => 'Imported from '.$data['source'].' supplier order '.$data['external_order_id'],
             ])->save();
 
-            $account = FinancialAccount::with('applications')->findOrFail($data['financial_account_id']);
+            $account = FinancialAccount::with('applications')->lockForUpdate()->findOrFail($data['financial_account_id']);
             $method = PaymentMethod::findOrFail($data['payment_method_id']);
             $this->assertPaymentSelection($account, $method, $branch, $data['currency'], (int) ($data['installment_count'] ?? 1));
             $balance = bcsub((string) $purchaseOrder->total_amount, (string) $paid, 4);
             if (bccomp((string) $data['amount'], $balance, 4) === 1) {
                 throw ValidationException::withMessages(['amount' => 'The payment exceeds the central purchase-order balance.']);
             }
+            $this->assertAvailableBalance($account, (string) $data['amount']);
 
             $payment = Payment::create([
                 'number' => 'PAY-'.Str::upper((string) Str::ulid()),
@@ -197,6 +198,21 @@ class IntegratedPurchaseOrderService
         if ($installmentCount > 1 && $account->kind !== 'credit_card') {
             throw ValidationException::withMessages(['installment_count' => 'Installments require a credit-card account.']);
         }
+    }
+
+    private function assertAvailableBalance(FinancialAccount $account, string $amount): void
+    {
+        $available = bcadd((string) ($account->available_balance ?? 0), '0', 4);
+        if (bccomp($available, $amount, 4) >= 0) {
+            return;
+        }
+
+        $shortfall = bcsub($amount, $available, 4);
+        $balanceLabel = $account->kind === 'credit_card' ? 'available credit' : 'available balance';
+
+        throw ValidationException::withMessages([
+            'financial_account_id' => "This account has insufficient {$balanceLabel}. Deposit {$account->currency} {$shortfall} more before posting this payment.",
+        ]);
     }
 
     private function summary(PurchaseOrder $purchaseOrder): array

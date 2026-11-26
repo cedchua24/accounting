@@ -4,16 +4,19 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\CustomerRefund;
+use App\Models\ChequeSettlement;
 use App\Models\EndOfDaySettlement;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountAdjustment;
 use App\Models\FinancialAccountTransfer;
 use App\Models\JournalLine;
 use App\Models\Payment;
+use App\Models\PaymentLine;
 use App\Models\PaymentObligation;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\Rule;
 
 class DashboardController extends Controller
 {
@@ -103,14 +106,15 @@ class DashboardController extends Controller
 
         $dayFrom = $filters['day_from'] ?? null;
         $dayTo = $filters['day_to'] ?? null;
-        $current = $this->paymentPeriod('outflow', $dayFrom, $dayTo);
+        $current = $this->liquidOutflowPeriod($dayFrom, $dayTo);
+        $commitments = $this->nonCashCommitmentPeriod($dayFrom, $dayTo);
         $previousDayFrom = null;
         $previousDayTo = null;
         $previous = null;
 
         if ($dayFrom && $dayTo) {
             [$previousDayFrom, $previousDayTo] = $this->previousPeriod($dayFrom, $dayTo);
-            $previous = $this->paymentPeriod('outflow', $previousDayFrom, $previousDayTo);
+            $previous = $this->liquidOutflowPeriod($previousDayFrom, $previousDayTo);
         }
 
         $change = $previous === null
@@ -120,6 +124,12 @@ class DashboardController extends Controller
         return response()->json([
             'total_payments' => $current['total'],
             'payment_count' => $current['count'],
+            'non_cash_commitments_total' => $commitments['total'],
+            'non_cash_commitment_count' => $commitments['count'],
+            'credit_card_charges' => $commitments['credit_card_total'],
+            'credit_card_charge_count' => $commitments['credit_card_count'],
+            'cheques_issued' => $commitments['cheque_total'],
+            'cheque_issued_count' => $commitments['cheque_count'],
             'previous_period_payments' => $previous['total'] ?? null,
             'previous_period_payment_count' => $previous['count'] ?? null,
             'net_change' => $change,
@@ -179,6 +189,8 @@ class DashboardController extends Controller
             'day_to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:day_from'],
             'as_of' => ['nullable', 'date_format:Y-m-d'],
             'limit' => ['nullable', 'integer', 'min:1', 'max:50'],
+            'payment_method_type' => ['nullable', Rule::in(['credit_card', 'cheque', 'other'])],
+            'financial_institution_id' => ['nullable', 'integer', 'exists:financial_institutions,id'],
         ]);
 
         $asOf = CarbonImmutable::createFromFormat(
@@ -188,12 +200,28 @@ class DashboardController extends Controller
         $dayFrom = $filters['day_from'] ?? $asOf->toDateString();
         $dayTo = $filters['day_to'] ?? $asOf->addDays(14)->toDateString();
         $limit = (int) ($filters['limit'] ?? 3);
+        $paymentMethodType = $filters['payment_method_type'] ?? null;
+        $financialInstitutionId = isset($filters['financial_institution_id'])
+            ? (int) $filters['financial_institution_id']
+            : null;
 
         $obligations = PaymentObligation::query()
             ->with(['financialAccount.institution', 'counterparty'])
             ->whereIn('status', ['open', 'partially_paid', 'overdue'])
             ->whereDate('due_date', '>=', $dayFrom)
             ->whereDate('due_date', '<=', $dayTo)
+            ->when($paymentMethodType, function ($query, string $type) {
+                $obligationTypes = match ($type) {
+                    'credit_card' => ['credit_card_statement'],
+                    'cheque' => ['issued_cheque'],
+                    default => ['purchase_order', 'expense', 'ibo', 'other'],
+                };
+
+                $query->whereIn('type', $obligationTypes);
+            })
+            ->when($financialInstitutionId, fn ($query, $institutionId) => $query
+                ->whereHas('financialAccount', fn ($account) => $account
+                    ->where('financial_institution_id', $institutionId)))
             ->withSum([
                 'allocations as posted_allocated_amount' => fn ($query) => $query
                     ->whereHas('payment', fn ($payment) => $payment->where('status', 'posted')),
@@ -215,6 +243,11 @@ class DashboardController extends Controller
                 $reference = $obligation->type === 'credit_card_statement'
                     ? 'Statement • '.CarbonImmutable::parse($obligation->statement_date ?? $obligation->due_date)->format('M Y')
                     : ($obligation->source_reference ?: $obligation->number);
+                $paymentMethodType = match ($obligation->type) {
+                    'credit_card_statement' => 'credit_card',
+                    'issued_cheque' => 'cheque',
+                    default => 'other',
+                };
 
                 return [
                     'id' => $obligation->id,
@@ -234,6 +267,9 @@ class DashboardController extends Controller
                     'days_until_due' => $daysUntilDue,
                     'is_overdue' => $daysUntilDue < 0,
                     'financial_account_id' => $obligation->financial_account_id,
+                    'financial_institution_id' => $obligation->financialAccount?->financial_institution_id,
+                    'financial_institution' => $obligation->financialAccount?->institution?->name,
+                    'payment_method_type' => $paymentMethodType,
                     'counterparty_id' => $obligation->counterparty_id,
                 ];
             })
@@ -248,6 +284,10 @@ class DashboardController extends Controller
             'day_to' => $dayTo,
             'as_of' => $asOf->toDateString(),
             'limit' => $limit,
+            'filters' => [
+                'payment_method_type' => $paymentMethodType,
+                'financial_institution_id' => $financialInstitutionId,
+            ],
         ]);
     }
 
@@ -347,7 +387,7 @@ class DashboardController extends Controller
         $limit = (int) ($filters['limit'] ?? 4);
 
         $payments = Payment::query()
-            ->with(['branch', 'salesInvoice', 'purchaseOrder', 'expense', 'lines.financialAccount'])
+            ->with(['branch', 'salesInvoice', 'purchaseOrder', 'expense', 'lines.financialAccount', 'lines.paymentMethod'])
             ->when($dayFrom, fn ($query, $date) => $query->whereDate('payment_date', '>=', $date))
             ->when($dayTo, fn ($query, $date) => $query->whereDate('payment_date', '<=', $date))
             ->orderByRaw('COALESCE(posted_at, updated_at) DESC')
@@ -360,20 +400,45 @@ class DashboardController extends Controller
                     ?? $payment->expense?->number
                     ?? $payment->number;
                 $account = $payment->lines->pluck('financialAccount.name')->filter()->unique()->join(', ');
-                $amount = $payment->direction === 'inflow'
+                $accountKinds = $payment->lines
+                    ->pluck('financialAccount.kind')
+                    ->filter();
+                $methodTypes = $payment->lines
+                    ->pluck('paymentMethod.type')
+                    ->filter();
+                $isCreditCardCharge = $payment->direction === 'outflow'
+                    && ($methodTypes->contains('credit_card')
+                        || ($accountKinds->isNotEmpty() && $accountKinds->every(fn ($kind) => $kind === 'credit_card')));
+                $isChequeIssued = $payment->direction === 'outflow'
+                    && $methodTypes->contains('cheque');
+                $isNonCashCommitment = $isCreditCardCharge || $isChequeIssued;
+                $amount = $payment->direction === 'inflow' || $isNonCashCommitment
                     ? bcadd((string) $payment->amount, '0', 4)
                     : bcsub('0.0000', (string) $payment->amount, 4);
-
-                return $this->activityItem(
-                    'payment',
-                    $payment->id,
-                    $payment->direction === 'inflow' ? 'in' : 'out',
-                    match ($payment->type) {
+                $title = $isChequeIssued
+                    ? match ($payment->type) {
+                        'purchase_order' => 'Supplier cheque issued',
+                        'expense' => 'Expense cheque issued',
+                        default => 'Cheque issued',
+                    }
+                    : ($isCreditCardCharge
+                    ? match ($payment->type) {
+                        'purchase_order' => 'Supplier card charge',
+                        'expense' => 'Expense card charge',
+                        default => 'Credit-card charge',
+                    }
+                    : match ($payment->type) {
                         'customer' => 'Customer payment',
                         'purchase_order' => 'Supplier payment',
                         'expense' => 'Expense payment',
                         default => 'Account payment',
-                    },
+                    });
+
+                return $this->activityItem(
+                    'payment',
+                    $payment->id,
+                    $isChequeIssued ? 'cheque' : ($isCreditCardCharge ? 'card' : ($payment->direction === 'inflow' ? 'in' : 'out')),
+                    $title,
                     collect([$payment->branch?->name, $reference])->filter()->join(' · '),
                     $account,
                     $amount,
@@ -547,6 +612,56 @@ class DashboardController extends Controller
         return [
             'total' => number_format((float) (clone $query)->sum('amount'), 4, '.', ''),
             'count' => $query->count(),
+        ];
+    }
+
+    private function liquidOutflowPeriod(?string $dayFrom, ?string $dayTo): array
+    {
+        $query = PaymentLine::query()
+            ->join('payments', 'payments.id', '=', 'payment_lines.payment_id')
+            ->join('financial_accounts', 'financial_accounts.id', '=', 'payment_lines.financial_account_id')
+            ->join('payment_methods', 'payment_methods.id', '=', 'payment_lines.payment_method_id')
+            ->where('payments.direction', 'outflow')
+            ->where('payments.status', 'posted')
+            ->whereIn('financial_accounts.kind', self::LIQUID_ACCOUNT_KINDS)
+            ->whereNotIn('payment_methods.type', ['credit_card', 'cheque'])
+            ->when($dayFrom, fn ($builder, $date) => $builder->whereDate('payments.payment_date', '>=', $date))
+            ->when($dayTo, fn ($builder, $date) => $builder->whereDate('payments.payment_date', '<=', $date));
+
+        $paymentTotal = (float) (clone $query)->sum('payment_lines.amount');
+        $paymentCount = (clone $query)->distinct()->count('payments.id');
+        $chequeSettlements = ChequeSettlement::query()
+            ->where('status', 'posted')
+            ->when($dayFrom, fn ($builder, $date) => $builder->whereDate('settlement_date', '>=', $date))
+            ->when($dayTo, fn ($builder, $date) => $builder->whereDate('settlement_date', '<=', $date));
+
+        return [
+            'total' => number_format($paymentTotal + (float) (clone $chequeSettlements)->sum('amount'), 4, '.', ''),
+            'count' => $paymentCount + $chequeSettlements->count(),
+        ];
+    }
+
+    private function nonCashCommitmentPeriod(?string $dayFrom, ?string $dayTo): array
+    {
+        $query = PaymentLine::query()
+            ->join('payments', 'payments.id', '=', 'payment_lines.payment_id')
+            ->join('payment_methods', 'payment_methods.id', '=', 'payment_lines.payment_method_id')
+            ->where('payments.direction', 'outflow')
+            ->where('payments.status', 'posted')
+            ->whereIn('payment_methods.type', ['credit_card', 'cheque'])
+            ->when($dayFrom, fn ($builder, $date) => $builder->whereDate('payments.payment_date', '>=', $date))
+            ->when($dayTo, fn ($builder, $date) => $builder->whereDate('payments.payment_date', '<=', $date));
+
+        $cardQuery = (clone $query)->where('payment_methods.type', 'credit_card');
+        $chequeQuery = (clone $query)->where('payment_methods.type', 'cheque');
+
+        return [
+            'total' => number_format((float) (clone $query)->sum('payment_lines.amount'), 4, '.', ''),
+            'count' => (clone $query)->distinct()->count('payments.id'),
+            'credit_card_total' => number_format((float) (clone $cardQuery)->sum('payment_lines.amount'), 4, '.', ''),
+            'credit_card_count' => (clone $cardQuery)->distinct()->count('payments.id'),
+            'cheque_total' => number_format((float) (clone $chequeQuery)->sum('payment_lines.amount'), 4, '.', ''),
+            'cheque_count' => (clone $chequeQuery)->distinct()->count('payments.id'),
         ];
     }
 

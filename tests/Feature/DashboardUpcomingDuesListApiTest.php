@@ -6,6 +6,7 @@ use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\Counterparty;
 use App\Models\FinancialAccount;
+use App\Models\FinancialInstitution;
 use App\Models\Payment;
 use App\Models\PaymentObligation;
 use App\Models\User;
@@ -121,12 +122,71 @@ class DashboardUpcomingDuesListApiTest extends TestCase
             ->assertJsonPath('total_amount_due', '300.0000');
     }
 
+    public function test_it_filters_due_items_by_payment_method_and_financial_institution(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$branch] = $this->accountingReferences();
+        $rcbc = FinancialInstitution::create([
+            'code' => 'RCBC', 'name' => 'RCBC', 'type' => 'bank', 'is_active' => true,
+        ]);
+        $bdo = FinancialInstitution::create([
+            'code' => 'BDO', 'name' => 'BDO', 'type' => 'bank', 'is_active' => true,
+        ]);
+
+        foreach ([[$rcbc, 'RCBC Card'], [$bdo, 'BDO Card']] as [$institution, $name]) {
+            $card = FinancialAccount::create([
+                'financial_institution_id' => $institution->id,
+                'name' => $name,
+                'kind' => 'credit_card',
+                'currency' => 'PHP',
+                'chart_account_id' => ChartAccount::create([
+                    'code' => 'CC-'.$institution->id, 'name' => $name.' liability', 'type' => 'liability',
+                ])->id,
+                'credit_limit' => 100000,
+                'is_company_wide' => true,
+            ]);
+            PaymentObligation::create([
+                'branch_id' => $branch->id,
+                'number' => 'DUE-'.$institution->code,
+                'type' => 'credit_card_statement',
+                'financial_account_id' => $card->id,
+                'statement_date' => '2026-10-01',
+                'due_date' => '2026-10-15',
+                'currency' => 'PHP',
+                'principal_amount' => 1000,
+            ]);
+        }
+        PaymentObligation::create([
+            'branch_id' => $branch->id,
+            'number' => 'OTHER-DUE',
+            'type' => 'other',
+            'due_date' => '2026-10-15',
+            'currency' => 'PHP',
+            'principal_amount' => 500,
+        ]);
+
+        $this->getJson('/api/dashboard/upcoming-dues-list?day_from=2026-10-01&day_to=2026-10-31&as_of=2026-10-11&payment_method_type=credit_card&financial_institution_id='.$rcbc->id)
+            ->assertOk()
+            ->assertJsonPath('total', 1)
+            ->assertJsonPath('total_amount_due', '1000.0000')
+            ->assertJsonPath('data.0.vendor', 'Card')
+            ->assertJsonPath('data.0.payment_method_type', 'credit_card')
+            ->assertJsonPath('data.0.financial_institution_id', $rcbc->id)
+            ->assertJsonPath('data.0.financial_institution', 'RCBC')
+            ->assertJsonPath('filters.payment_method_type', 'credit_card')
+            ->assertJsonPath('filters.financial_institution_id', $rcbc->id);
+    }
+
     public function test_it_validates_filters_and_requires_authentication(): void
     {
         Sanctum::actingAs(User::factory()->create());
         $this->getJson('/api/dashboard/upcoming-dues-list?limit=51')
             ->assertUnprocessable()
             ->assertJsonValidationErrors('limit');
+
+        $this->getJson('/api/dashboard/upcoming-dues-list?payment_method_type=cash')
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('payment_method_type');
 
         auth()->forgetGuards();
         $this->getJson('/api/dashboard/upcoming-dues-list')->assertUnauthorized();
