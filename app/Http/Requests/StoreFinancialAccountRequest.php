@@ -48,7 +48,7 @@ class StoreFinancialAccountRequest extends FormRequest
                 'required',
                 Rule::exists('financial_account_types', 'code')->where('is_active', true),
             ],
-            'name' => ['required', 'string', 'max:255'],
+            'name' => [Rule::requiredIf(! $this->filled('account_holder')), 'nullable', 'string', 'max:255'],
             'account_number' => [Rule::requiredIf($this->kind !== 'cash'), 'nullable', 'string', 'max:100'],
             'account_holder' => ['nullable', 'integer', Rule::exists('user_accounts', 'id')->where('is_active', true)],
             'description' => ['nullable', 'string', 'max:255'],
@@ -116,6 +116,11 @@ class StoreFinancialAccountRequest extends FormRequest
     {
         if ($this->has('currency')) {
             $this->merge(['currency' => strtoupper((string) $this->currency)]);
+        }
+        if (! $this->filled('name') && $this->filled('account_holder')) {
+            $this->merge([
+                'name' => \App\Models\FinancialAccount::normalizeAccountName(null, null, $this->input('kind')),
+            ]);
         }
         $applications = $this->input('application_ids', $this->input('applications'));
         if (is_array($applications)) {

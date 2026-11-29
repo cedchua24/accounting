@@ -104,17 +104,27 @@ class CreditCardCycleService
         ?int $branchId = null,
     ): PaymentObligation
     {
-        $obligation = PaymentObligation::firstOrNew([
-            'type' => 'credit_card_statement',
-            'financial_account_id' => $account->id,
-            'statement_date' => $statementDate->toDateString(),
-        ]);
+        $obligation = PaymentObligation::query()
+            ->where('type', 'credit_card_statement')
+            ->where('financial_account_id', $account->id)
+            ->whereDate('statement_date', $statementDate->toDateString())
+            ->first() ?? new PaymentObligation([
+                'type' => 'credit_card_statement',
+                'financial_account_id' => $account->id,
+                'statement_date' => $statementDate->toDateString(),
+            ]);
 
         if ($obligation->exists) {
             if ($enforceDueDate && ! $obligation->due_date->isSameDay($dueDate)) {
-                throw ValidationException::withMessages([
-                    'due_date' => "This statement cycle already has due date {$obligation->due_date->toDateString()}.",
-                ]);
+                $hasPostedCharges = $obligation->charges()
+                    ->whereHas('paymentLine.payment', fn ($query) => $query->where('status', 'posted'))
+                    ->exists();
+                if ($hasPostedCharges || (float) $this->paidAmount($obligation) > 0) {
+                    throw ValidationException::withMessages([
+                        'due_date' => "This statement cycle already has due date {$obligation->due_date->toDateString()}.",
+                    ]);
+                }
+                $obligation->update(['due_date' => $dueDate->toDateString()]);
             }
 
             return $obligation;

@@ -29,12 +29,18 @@ class PaymentMethodApiTest extends TestCase
             'code' => 'OLD-CASH', 'name' => 'Old cash method', 'type' => 'cash',
             'is_active' => false,
         ]);
+        PaymentMethod::create([
+            'code' => 'INTERNAL_CLEARING', 'name' => 'Interbranch Settlement', 'type' => 'other',
+        ]);
 
         $this->getJson('/api/payment-methods')
             ->assertOk()
             ->assertJsonCount(3, 'data')
             ->assertJsonPath('data.0.id', $bank->id)
-            ->assertJsonPath('data.1.id', $card->id);
+            ->assertJsonPath('data.0.compatible_funding_account_kinds', ['bank_account', 'checking_account'])
+            ->assertJsonPath('data.1.id', $card->id)
+            ->assertJsonPath('data.1.compatible_funding_account_kinds', [])
+            ->assertJsonMissing(['code' => 'INTERNAL_CLEARING']);
 
         $this->getJson('/api/payment-methods?active=1')
             ->assertOk()

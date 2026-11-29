@@ -695,3 +695,33 @@ php artisan accounting:import-legacy-payment-accounts
 ```
 
 The command imports `bank` into `financial_institutions` and `payment_type_po` into `financial_accounts`, generating a separate chart account for every financial account. Central IDs are generated fresh. The original IDs remain available through `legacy_source` and `legacy_id`, and rerunning the command updates the same imported records without duplication. Applicability comes from `is_customer`, `is_supplier`, and observed customer, PO, expense, and obligation-payment history. Never-used accounts are marked `unclassified` for manual review. Imported accounts start as company-wide because the legacy source has no branch-access data; review their access before production cutover. Mutable legacy `balance` and `total_balance_due` values are intentionally excluded; cached balances are rebuilt from posted journals.
+# Shop branch identity
+
+Authenticated shop applications can verify the branch mapping accepted by Accounting:
+
+```http
+GET /api/integrations/shop-branch
+Authorization: Bearer {accounting_session_token}
+X-Accounting-Source: bakingstore-branch-1
+X-External-Branch-Id: 5
+```
+
+Successful response:
+
+```json
+{
+  "accepted": true,
+  "integration_id": 1,
+  "source_key": "bakingstore-branch-1",
+  "display_name": "MDR Commonwealth",
+  "external_branch_id": 5,
+  "accounting_branch": {
+    "id": 1,
+    "code": "MDR-COMMONWEALTH",
+    "name": "MDR Commonwealth"
+  }
+}
+```
+
+Mappings are stored in `shop_branch_integrations`. The source key and external branch ID identify the shop but are not secrets. Security is provided by the Accounting bearer token obtained from `/api/integrations/bakingstore/session`. Unmapped or inactive integrations or branches are rejected with HTTP 422.
+

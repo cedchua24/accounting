@@ -106,6 +106,35 @@ class ChequeApiTest extends TestCase
         ])->assertStatus(409);
     }
 
+    public function test_an_outstanding_cheque_due_date_can_be_corrected_with_an_audit_record(): void
+    {
+        $cheque = $this->cheque($this->checkingAccount(), [
+            'issue_date' => '2026-11-01',
+            'due_date' => '2026-11-05',
+        ]);
+
+        $this->patchJson("/api/cheques/{$cheque->id}/due-date", [
+            'due_date' => '2026-11-12',
+            'reason' => 'Supplier approved a revised clearing date.',
+        ])->assertOk()
+            ->assertJsonPath('cheque.due_date', '2026-11-12T00:00:00.000000Z')
+            ->assertJsonPath('adjustment.old_due_date', '2026-11-05T00:00:00.000000Z')
+            ->assertJsonPath('adjustment.new_due_date', '2026-11-12T00:00:00.000000Z')
+            ->assertJsonPath('adjustment.reason', 'Supplier approved a revised clearing date.')
+            ->assertJsonPath('adjustment.adjusted_by', auth()->id());
+
+        $this->assertDatabaseHas('cheque_due_date_adjustments', [
+            'cheque_id' => $cheque->id,
+            'reason' => 'Supplier approved a revised clearing date.',
+        ]);
+
+        $cheque->update(['status' => 'paid', 'payment_date' => '2026-11-10']);
+        $this->patchJson("/api/cheques/{$cheque->id}/due-date", [
+            'due_date' => '2026-11-15',
+            'reason' => 'Should not be accepted.',
+        ])->assertStatus(409);
+    }
+
     public function test_cheque_summary_reports_due_and_outstanding_amounts(): void
     {
         $account = $this->checkingAccount();

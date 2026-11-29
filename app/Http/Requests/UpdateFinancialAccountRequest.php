@@ -20,6 +20,7 @@ class UpdateFinancialAccountRequest extends FormRequest
         /** @var FinancialAccount $account */
         $account = $this->route('financial_account');
         $kind = $this->input('kind', $account->kind);
+        $effectiveHolderId = $this->input('account_holder', $account->account_holder);
         $requiresInstitution = $kind !== 'cash'
             && ($this->has('financial_institution_id') || ! $account->financial_institution_id);
         $requiresAccountNumber = $kind !== 'cash'
@@ -56,7 +57,7 @@ class UpdateFinancialAccountRequest extends FormRequest
                 'required',
                 Rule::exists('financial_account_types', 'code')->where('is_active', true),
             ],
-            'name' => ['sometimes', 'required', 'string', 'max:255'],
+            'name' => ['sometimes', Rule::requiredIf(! $effectiveHolderId), 'nullable', 'string', 'max:255'],
             'account_number' => [
                 Rule::requiredIf($requiresAccountNumber),
                 'nullable',
@@ -120,6 +121,18 @@ class UpdateFinancialAccountRequest extends FormRequest
     {
         if ($this->has('currency')) {
             $this->merge(['currency' => strtoupper((string) $this->currency)]);
+        }
+        /** @var FinancialAccount $account */
+        $account = $this->route('financial_account');
+        $effectiveHolderId = $this->input('account_holder', $account?->account_holder);
+        if ($this->has('name') && ! $this->filled('name') && $effectiveHolderId) {
+            $this->merge([
+                'name' => FinancialAccount::normalizeAccountName(
+                    null,
+                    null,
+                    $this->input('kind', $account?->kind),
+                ),
+            ]);
         }
         $applications = $this->input('application_ids', $this->input('applications'));
         if (is_array($applications)) {

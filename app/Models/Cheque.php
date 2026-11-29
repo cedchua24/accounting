@@ -58,6 +58,11 @@ class Cheque extends Model
         return $this->hasMany(ChequeSettlement::class);
     }
 
+    public function dueDateAdjustments()
+    {
+        return $this->hasMany(ChequeDueDateAdjustment::class)->latest('id');
+    }
+
     public function linkedExpenses()
     {
         return $this->hasMany(Expense::class);

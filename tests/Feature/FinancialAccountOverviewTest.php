@@ -3,9 +3,11 @@
 namespace Tests\Feature;
 
 use App\Models\ChartAccount;
+use App\Models\Branch;
 use App\Models\FinancialAccount;
 use App\Models\JournalEntry;
 use App\Models\PaymentMethod;
+use App\Models\ShopBranchIntegration;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -15,6 +17,88 @@ use Tests\TestCase;
 class FinancialAccountOverviewTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_external_branch_headers_filter_available_accounts(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+
+        $makeBranch = function (string $code, string $name, string $source, int $legacyId): Branch {
+            $inventory = ChartAccount::create(['code' => $code.'-INV', 'name' => $name.' inventory', 'type' => 'asset']);
+            $dueFrom = ChartAccount::create(['code' => $code.'-DF', 'name' => $name.' due from', 'type' => 'asset']);
+            $dueTo = ChartAccount::create(['code' => $code.'-DT', 'name' => $name.' due to', 'type' => 'liability']);
+
+            return Branch::create([
+                'code' => $code,
+                'name' => $name,
+                'inventory_account_id' => $inventory->id,
+                'due_from_account_id' => $dueFrom->id,
+                'due_to_account_id' => $dueTo->id,
+                'legacy_source' => $source,
+                'legacy_id' => $legacyId,
+                'is_active' => true,
+            ]);
+        };
+
+        $commonwealth = $makeBranch('MDR-COMMONWEALTH', 'MDR Commonwealth', 'bakingstore-branch-1.shop', 5);
+        $caloocan = $makeBranch('MDR-CALOOCAN', 'MDR Caloocan', 'bakingstore-branch-2.shop', 8);
+        ShopBranchIntegration::create([
+            'branch_id' => $commonwealth->id,
+            'source_key' => 'bakingstore-branch-1',
+            'display_name' => 'MDR Commonwealth',
+            'external_branch_id' => 5,
+            'is_active' => true,
+        ]);
+        ShopBranchIntegration::create([
+            'branch_id' => $caloocan->id,
+            'source_key' => 'bakingstore-branch-2',
+            'display_name' => 'MDR Caloocan',
+            'external_branch_id' => 8,
+            'is_active' => true,
+        ]);
+
+        $makeAccount = function (string $name, bool $companyWide = false): FinancialAccount {
+            $ledger = ChartAccount::create([
+                'code' => 'LEDGER-'.strtoupper(str_replace(' ', '-', $name)),
+                'name' => $name,
+                'type' => 'asset',
+            ]);
+
+            return FinancialAccount::create([
+                'name' => $name,
+                'kind' => 'e_wallet',
+                'currency' => 'PHP',
+                'chart_account_id' => $ledger->id,
+                'is_company_wide' => $companyWide,
+            ]);
+        };
+
+        $commonwealthOnly = $makeAccount('Commonwealth Wallet');
+        $commonwealthOnly->accessibleBranches()->attach($commonwealth);
+        $caloocanOnly = $makeAccount('Caloocan Wallet');
+        $caloocanOnly->accessibleBranches()->attach($caloocan);
+        $companyWide = $makeAccount('Company Wallet', true);
+
+        $this->withHeaders([
+            'X-Accounting-Source' => 'bakingstore-branch-1',
+            'X-External-Branch-Id' => '5',
+        ])->getJson('/api/financial-accounts')
+            ->assertOk()
+            ->assertJsonFragment(['id' => $commonwealthOnly->id])
+            ->assertJsonFragment(['id' => $companyWide->id])
+            ->assertJsonMissing(['id' => $caloocanOnly->id]);
+    }
+
+    public function test_unmapped_external_branch_headers_are_rejected(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+
+        $this->withHeaders([
+            'X-Accounting-Source' => 'bakingstore-branch-1',
+            'X-External-Branch-Id' => '999',
+        ])->getJson('/api/financial-accounts')
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('external_branch');
+    }
 
     public function test_index_returns_current_savings_and_credit_card_limits(): void
     {

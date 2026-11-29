@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class Branch extends Model
 {
@@ -26,5 +27,10 @@ class Branch extends Model
     public function dueToAccount()
     {
         return $this->belongsTo(ChartAccount::class, 'due_to_account_id');
+    }
+
+    public function shopIntegrations(): HasMany
+    {
+        return $this->hasMany(ShopBranchIntegration::class);
     }
 }

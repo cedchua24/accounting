@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreChequeRequest;
+use App\Http\Requests\UpdateChequeDueDateRequest;
 use App\Models\Cheque;
 use App\Models\ChequeSettlement;
 use App\Models\Expense;
@@ -227,6 +228,45 @@ class ChequeController extends Controller
         $cheque->update($request->validated());
 
         return $cheque->fresh(self::RELATIONS);
+    }
+
+    public function updateDueDate(UpdateChequeDueDateRequest $request, Cheque $cheque)
+    {
+        abort_unless(in_array($cheque->status, Cheque::OUTSTANDING_STATUSES, true), 409, 'Only an outstanding cheque due date can be edited.');
+
+        $result = DB::transaction(function () use ($request, $cheque) {
+            $cheque = Cheque::query()->lockForUpdate()->findOrFail($cheque->id);
+            abort_unless(in_array($cheque->status, Cheque::OUTSTANDING_STATUSES, true), 409, 'Only an outstanding cheque due date can be edited.');
+
+            $data = $request->validated();
+            $newDueDate = \Carbon\Carbon::parse($data['due_date'])->startOfDay();
+            if ($newDueDate->lt($cheque->issue_date)) {
+                throw ValidationException::withMessages([
+                    'due_date' => 'The cheque due date cannot be before its issue date.',
+                ]);
+            }
+            if ($newDueDate->isSameDay($cheque->due_date)) {
+                throw ValidationException::withMessages([
+                    'due_date' => 'Choose a different due date.',
+                ]);
+            }
+
+            $adjustment = $cheque->dueDateAdjustments()->create([
+                'old_due_date' => $cheque->due_date,
+                'new_due_date' => $newDueDate,
+                'reason' => $data['reason'],
+                'adjusted_by' => $request->user()?->id,
+            ]);
+            $cheque->update(['due_date' => $newDueDate]);
+
+            return [
+                'message' => 'Cheque due date updated successfully.',
+                'adjustment' => $adjustment->load('adjustedByUser:id,name'),
+                'cheque' => $cheque->fresh(self::RELATIONS),
+            ];
+        });
+
+        return response()->json($result);
     }
 
     public function markPaid(Request $request, Cheque $cheque)

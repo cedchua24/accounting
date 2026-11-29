@@ -9,6 +9,10 @@ class PaymentMethod extends Model
 {
     use HasFactory;
 
+    protected $appends = ['compatible_funding_account_kinds'];
+
+    public const HIDDEN_OPERATIONAL_CODES = ['INTERNAL_CLEARING'];
+
     public const CREDIT_CARD_PAYMENT_TYPES = ['cash', 'bank_transfer', 'e_wallet'];
     public const CHEQUE_SETTLEMENT_TYPES = ['cash', 'bank_transfer', 'e_wallet'];
     public const LOAN_PAYMENT_TYPES = ['cash', 'bank_transfer', 'cheque', 'e_wallet'];
@@ -41,5 +45,10 @@ class PaymentMethod extends Model
             'e_wallet' => ['e_wallet'],
             default => [],
         };
+    }
+
+    public function getCompatibleFundingAccountKindsAttribute(): array
+    {
+        return $this->compatibleFundingAccountKinds();
     }
 }

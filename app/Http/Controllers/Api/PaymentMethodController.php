@@ -73,6 +73,7 @@ class PaymentMethodController extends Controller
     private function query(array $filters)
     {
         return PaymentMethod::query()
+            ->whereNotIn('code', PaymentMethod::HIDDEN_OPERATIONAL_CODES)
             ->when($filters['type'] ?? null, fn ($query, $type) => $query->where('type', $type))
             ->when(array_key_exists('active', $filters), fn ($query) => $query->where('is_active', $filters['active']))
             ->when(array_key_exists('creates_obligation', $filters), fn ($query) => $query->where('creates_obligation', $filters['creates_obligation']))

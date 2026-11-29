@@ -36,6 +36,7 @@ use App\Http\Controllers\Api\PaymentMethodController;
 use App\Http\Controllers\Api\PaymentObligationController;
 use App\Http\Controllers\Api\PurchaseOrderController;
 use App\Http\Controllers\Api\SalesInvoiceController;
+use App\Http\Controllers\Api\ShopBranchController;
 use App\Http\Controllers\Api\TransactionTypeController;
 use App\Http\Controllers\Api\UserAccountController;
 use App\Http\Controllers\Api\UserController;
@@ -59,6 +60,7 @@ Route::post('/integrations/bakingstore/session', [AuthController::class, 'exchan
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
+    Route::get('/integrations/shop-branch', [ShopBranchController::class, 'show']);
     Route::get('/collections', [CollectionController::class, 'index']);
     Route::get('/dashboard/total-cash-balance', [DashboardController::class, 'totalCashBalance']);
     Route::get('/dashboard/collections', [DashboardController::class, 'collections']);
@@ -77,7 +79,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/credit-cards/{financialAccount}', [CreditCardController::class, 'show']);
     Route::get('/credit-cards/{financialAccount}/payment-methods', [CreditCardController::class, 'paymentMethods']);
     Route::get('/credit-cards/{financialAccount}/funding-accounts', [CreditCardController::class, 'fundingAccounts']);
+    Route::get('/credit-cards/{financialAccount}/transactions', [CreditCardController::class, 'transactions']);
     Route::post('/credit-cards/{financialAccount}/transactions', [CreditCardController::class, 'storeTransaction']);
+    Route::put('/credit-cards/{financialAccount}/transactions/{payment}', [CreditCardController::class, 'updateTransaction']);
     Route::post('/credit-cards/{financialAccount}/payments', [CreditCardController::class, 'pay']);
     Route::post('/credit-cards/{financialAccount}/settle-from-balance', [CreditCardController::class, 'settleFromBalance']);
     Route::get('/credit-cards/{financialAccount}/adjustments', [CreditCardController::class, 'adjustments']);
@@ -131,6 +135,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/cheques/{cheque}/settlement-options', [ChequeController::class, 'settlementOptions']);
     Route::post('/cheques/{cheque}/settle', [ChequeController::class, 'settle']);
     Route::post('/cheques/{cheque}/void-settlement', [ChequeController::class, 'voidSettlement']);
+    Route::patch('/cheques/{cheque}/due-date', [ChequeController::class, 'updateDueDate']);
     Route::get('/loans/creation-options', [LoanController::class, 'creationOptions']);
     Route::get('/loans/upcoming-dues', [LoanController::class, 'upcomingDues']);
       Route::get('/loan-payments', [LoanController::class, 'paidPayments']);

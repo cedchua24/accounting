@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\FinancialAccount;
+use App\Models\Counterparty;
+use App\Models\PurchaseOrder;
 use App\Models\PaymentMethod;
 use App\Models\PaymentObligation;
 use App\Models\User;
@@ -119,6 +121,83 @@ class CreditCardTransactionApiTest extends TestCase
             ->whereDate('statement_date', '2026-10-17')
             ->firstOrFail();
         $this->assertSame('2026-11-15', $obligation->due_date->toDateString());
+    }
+
+    public function test_it_edits_only_dates_and_details_by_reversing_and_replacing_the_charge(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$branch, , $card] = $this->cardSetup(10000);
+        PaymentMethod::create([
+            'code' => 'CARD-EDIT', 'name' => 'Credit Card', 'type' => 'credit_card',
+        ]);
+
+        $created = $this->postJson("/api/credit-cards/{$card->id}/transactions", [
+            'payment_date' => '2026-10-04',
+            'amount' => 1200,
+            'installment_count' => 2,
+            'reference' => 'OLD-REF',
+            'memo' => 'Original amount',
+        ])->assertCreated();
+        $supplier = Counterparty::create([
+            'type' => 'supplier', 'code' => 'SUP-EDIT', 'name' => 'Edit Supplier',
+        ]);
+        $purchaseOrder = PurchaseOrder::create([
+            'branch_id' => $branch->id,
+            'number' => 'PO-3107',
+            'supplier_id' => $supplier->id,
+            'order_date' => '2026-10-04',
+            'currency' => 'PHP',
+            'total_amount' => 1200,
+        ]);
+        \App\Models\Payment::findOrFail($created->json('id'))->update([
+            'type' => 'purchase_order',
+            'branch_id' => $branch->id,
+            'purchase_order_id' => $purchaseOrder->id,
+        ]);
+
+        $updated = $this->putJson("/api/credit-cards/{$card->id}/transactions/{$created->json('id')}", [
+            'payment_date' => '2026-10-06',
+            'due_date' => '2026-11-20',
+            'memo' => 'Corrected date and details',
+        ])->assertOk()
+            ->assertJsonPath('replaced_payment_id', $created->json('id'))
+            ->assertJsonPath('payment_date', '2026-10-06T00:00:00.000000Z')
+            ->assertJsonPath('amount', '1200.0000')
+            ->assertJsonPath('type', 'purchase_order')
+            ->assertJsonPath('memo', 'Corrected date and details')
+            ->assertJsonPath('lines.0.reference', 'OLD-REF')
+            ->assertJsonPath('lines.0.installment_count', 2);
+
+        $this->assertDatabaseHas('payments', [
+            'id' => $created->json('id'),
+            'status' => 'voided',
+        ]);
+        $this->assertDatabaseHas('payments', [
+            'id' => $updated->json('id'),
+            'status' => 'posted',
+            'amount' => 1200,
+        ]);
+        $this->assertSame('1200.0000', $card->fresh()->current_balance);
+        $this->assertSame('8800.0000', $card->fresh()->available_balance);
+
+        $this->getJson("/api/credit-cards/{$card->id}/transactions")
+            ->assertOk()
+            ->assertJsonCount(1)
+            ->assertJsonPath('0.id', $updated->json('id'))
+            ->assertJsonPath('0.amount', '1200.0000')
+            ->assertJsonPath('0.due_date', '2026-11-20')
+            ->assertJsonPath('0.purchase_order_number', 'PO-3107')
+            ->assertJsonPath('0.branch_name', 'Main Branch');
+
+        $this->getJson('/api/credit-cards?as_of=2026-10-06')
+            ->assertOk()
+            ->assertJsonPath('data.0.source_purchase_order_number', 'PO-3107')
+            ->assertJsonPath('data.0.source_branch_name', 'Main Branch');
+
+        $this->putJson("/api/credit-cards/{$card->id}/transactions/{$updated->json('id')}", [
+            'payment_date' => '2026-10-07',
+            'amount' => 800,
+        ])->assertUnprocessable()->assertJsonValidationErrors('amount');
     }
 
     private function cardSetup(float $limit): array

@@ -196,6 +196,23 @@ class FinancialAccountManagementApiTest extends TestCase
         ]);
     }
 
+    public function test_account_name_is_optional_when_an_account_holder_is_selected(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $account = $this->createBankAccount();
+        $holder = UserAccount::firstWhere('code', 'EXAMPLE-COMPANY');
+
+        $this->patchJson("/api/financial-accounts/{$account->id}", [
+            'name' => '',
+            'account_holder' => $holder->id,
+        ])->assertOk()
+            ->assertJsonPath('name', 'Bank Account')
+            ->assertJsonPath('account_holder', $holder->id)
+            ->assertJsonPath('user_account.name', 'Example Company');
+
+        $this->assertSame('Bank Account', $account->fresh()->name);
+    }
+
     public function test_restricted_account_requires_branch_access_when_scope_is_changed(): void
     {
         Sanctum::actingAs(User::factory()->create());

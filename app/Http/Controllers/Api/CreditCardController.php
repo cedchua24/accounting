@@ -6,9 +6,11 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreCreditCardAdjustmentRequest;
 use App\Http\Requests\StoreCreditCardPaymentRequest;
 use App\Http\Requests\StoreCreditCardTransactionRequest;
+use App\Http\Requests\UpdateCreditCardTransactionRequest;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountAdjustment;
 use App\Models\Payment;
+use App\Models\PaymentLine;
 use App\Models\PaymentMethod;
 use App\Models\PaymentObligation;
 use App\Services\CreditCardCycleService;
@@ -48,6 +50,8 @@ class CreditCardController extends Controller
                 'institution', 'userAccount', 'ownerBranch', 'accessibleBranches',
                 'defaultDebitAccount',
                 'creditCardStatements.allocations.payment',
+                'creditCardStatements.charges.paymentLine.payment.branch',
+                'creditCardStatements.charges.paymentLine.payment.purchaseOrder.branch',
             ])
             ->where('kind', 'credit_card')
             ->when($filters['branch_id'] ?? null, fn ($query, $branch) => $query->availableToBranch((int) $branch))
@@ -329,63 +333,163 @@ class CreditCardController extends Controller
     {
         abort_unless($financialAccount->kind === 'credit_card', 404, 'The selected financial account is not a credit card.');
 
-        $payment = DB::transaction(function () use ($request, $financialAccount) {
-            $card = FinancialAccount::query()->with('defaultDebitAccount')->lockForUpdate()->findOrFail($financialAccount->id);
-            $data = $request->validated();
-            $amount = bcadd((string) $data['amount'], '0', 4);
+        $payment = DB::transaction(fn () => $this->postCardTransaction(
+            $financialAccount,
+            $request->validated(),
+            $request->user()->id,
+        ));
 
-            if (! $card->defaultDebitAccount?->is_active || ! $card->defaultDebitAccount?->is_postable) {
-                throw ValidationException::withMessages([
-                    'credit_card' => 'The credit card must have an active, postable dedicated debit ledger.',
-                ]);
-            }
+        return response()->json($payment, 201);
+    }
 
-            $method = PaymentMethod::query()
-                ->where('type', 'credit_card')
-                ->where('is_active', true)
-                ->orderBy('id')
-                ->first();
-            if (! $method) {
-                throw ValidationException::withMessages([
-                    'credit_card' => 'Configure one active credit-card payment method before posting transactions.',
-                ]);
-            }
+    public function transactions(FinancialAccount $financialAccount)
+    {
+        abort_unless($financialAccount->kind === 'credit_card', 404, 'The selected financial account is not a credit card.');
 
-            if (bccomp((string) $card->available_balance, $amount, 4) === -1) {
-                throw ValidationException::withMessages([
-                    'amount' => "The transaction exceeds the card's available credit of {$card->currency} {$card->available_balance}.",
-                ]);
-            }
+        return PaymentLine::query()
+            ->where('financial_account_id', $financialAccount->id)
+            ->whereHas('paymentMethod', fn ($query) => $query->where('type', 'credit_card'))
+            ->whereHas('payment', fn ($query) => $query
+                ->where('direction', 'outflow')
+                ->where('status', 'posted'))
+            ->with(['payment.branch', 'payment.purchaseOrder.branch', 'obligationCharges.obligation'])
+            ->get()
+            ->sortByDesc(fn (PaymentLine $line) => $line->payment->payment_date?->format('Y-m-d').' '.str_pad((string) $line->payment_id, 12, '0', STR_PAD_LEFT))
+            ->values()
+            ->map(fn (PaymentLine $line) => [
+                'id' => $line->payment->id,
+                'number' => $line->payment->number,
+                'payment_date' => $line->payment->payment_date?->toDateString(),
+                'due_date' => $line->obligationCharges->first()?->obligation?->due_date?->toDateString(),
+                'amount' => $line->amount,
+                'installment_count' => $line->installment_count,
+                'reference' => $line->reference,
+                'memo' => $line->payment->memo,
+                'currency' => $line->payment->currency,
+                'purchase_order_number' => $line->payment->purchaseOrder?->number,
+                'branch_name' => $line->payment->branch?->name
+                    ?? $line->payment->purchaseOrder?->branch?->name,
+            ]);
+    }
 
-            $payment = Payment::create([
+    public function updateTransaction(UpdateCreditCardTransactionRequest $request, FinancialAccount $financialAccount, Payment $payment)
+    {
+        abort_unless($financialAccount->kind === 'credit_card', 404, 'The selected financial account is not a credit card.');
+
+        $replacement = DB::transaction(function () use ($request, $financialAccount, $payment) {
+            $original = Payment::query()
+                ->with('lines.paymentMethod')
+                ->lockForUpdate()
+                ->findOrFail($payment->id);
+            $cardLine = $original->lines->firstWhere('financial_account_id', $financialAccount->id);
+
+            abort_unless(
+                $original->direction === 'outflow'
+                && $original->status === 'posted'
+                && $cardLine?->paymentMethod?->type === 'credit_card',
+                409,
+                'Only an active posted credit-card charge can be edited.'
+            );
+
+            $data = [
+                ...$request->validated(),
+                'amount' => $cardLine->amount,
+                'installment_count' => $cardLine->installment_count,
+                'reference' => $cardLine->reference,
+            ];
+
+            $this->postingService->void($original, 'Edited credit-card transaction', $request->user()->id);
+            $replacement = Payment::create([
                 'number' => 'PAY-'.Str::upper((string) Str::ulid()),
-                'branch_id' => null,
-                'type' => 'chart_account',
-                'direction' => 'outflow',
-                'offset_account_id' => $card->default_debit_account_id,
+                'branch_id' => $original->branch_id,
+                'type' => $original->type,
+                'direction' => $original->direction,
+                'counterparty_id' => $original->counterparty_id,
+                'sales_invoice_id' => $original->sales_invoice_id,
+                'purchase_order_id' => $original->purchase_order_id,
+                'expense_id' => $original->expense_id,
+                'offset_account_id' => $original->offset_account_id,
                 'payment_date' => $data['payment_date'],
-                'currency' => $card->currency,
-                'amount' => $amount,
-                'idempotency_key' => $data['idempotency_key'] ?? null,
+                'currency' => $original->currency,
+                'amount' => $cardLine->amount,
                 'memo' => $data['memo'] ?? null,
                 'created_by' => $request->user()->id,
             ]);
-            $payment->lines()->create([
-                'financial_account_id' => $card->id,
-                'payment_method_id' => $method->id,
-                'amount' => $amount,
-                'installment_count' => $data['installment_count'] ?? 1,
-                'reference' => $data['reference'] ?? null,
+            $replacement->lines()->create([
+                'financial_account_id' => $cardLine->financial_account_id,
+                'payment_method_id' => $cardLine->payment_method_id,
+                'amount' => $cardLine->amount,
+                'installment_count' => $cardLine->installment_count,
+                'reference' => $cardLine->reference,
             ]);
-
-            return $this->postingService->post(
-                $payment,
+            $replacement->allocations()->createMany($original->allocations->map(fn ($allocation) => [
+                'payment_obligation_id' => $allocation->payment_obligation_id,
+                'amount' => $allocation->amount,
+            ])->all());
+            $replacement = $this->postingService->post(
+                $replacement,
                 $request->user()->id,
                 $data['due_date'] ?? null,
             );
+            $original->update(['void_reason' => "Edited and replaced by {$replacement->number}"]);
+            $replacement->setAttribute('replaced_payment_id', $original->id);
+
+            return $replacement;
         });
 
-        return response()->json($payment, 201);
+        return response()->json($replacement);
+    }
+
+    private function postCardTransaction(FinancialAccount $financialAccount, array $data, ?int $userId): Payment
+    {
+        $card = FinancialAccount::query()->with('defaultDebitAccount')->lockForUpdate()->findOrFail($financialAccount->id);
+        $amount = bcadd((string) $data['amount'], '0', 4);
+
+        if (! $card->defaultDebitAccount?->is_active || ! $card->defaultDebitAccount?->is_postable) {
+            throw ValidationException::withMessages([
+                'credit_card' => 'The credit card must have an active, postable dedicated debit ledger.',
+            ]);
+        }
+
+        $method = PaymentMethod::query()
+            ->where('type', 'credit_card')
+            ->where('is_active', true)
+            ->orderBy('id')
+            ->first();
+        if (! $method) {
+            throw ValidationException::withMessages([
+                'credit_card' => 'Configure one active credit-card payment method before posting transactions.',
+            ]);
+        }
+
+        if (bccomp((string) $card->available_balance, $amount, 4) === -1) {
+            throw ValidationException::withMessages([
+                'amount' => "The transaction exceeds the card's available credit of {$card->currency} {$card->available_balance}.",
+            ]);
+        }
+
+        $payment = Payment::create([
+            'number' => 'PAY-'.Str::upper((string) Str::ulid()),
+            'branch_id' => null,
+            'type' => 'chart_account',
+            'direction' => 'outflow',
+            'offset_account_id' => $card->default_debit_account_id,
+            'payment_date' => $data['payment_date'],
+            'currency' => $card->currency,
+            'amount' => $amount,
+            'idempotency_key' => $data['idempotency_key'] ?? null,
+            'memo' => $data['memo'] ?? null,
+            'created_by' => $userId,
+        ]);
+        $payment->lines()->create([
+            'financial_account_id' => $card->id,
+            'payment_method_id' => $method->id,
+            'amount' => $amount,
+            'installment_count' => $data['installment_count'] ?? 1,
+            'reference' => $data['reference'] ?? null,
+        ]);
+
+        return $this->postingService->post($payment, $userId, $data['due_date'] ?? null);
     }
 
     public function adjustments(Request $request, FinancialAccount $financialAccount)
@@ -507,6 +611,14 @@ class CreditCardController extends Controller
             ->sortBy('due_date')
             ->values();
         $nearestStatement = $statements->first();
+        $nearestStatementModel = $nearestStatement
+            ? $card->creditCardStatements->firstWhere('id', $nearestStatement['id'])
+            : null;
+        $sourcePayment = $nearestStatementModel?->charges
+            ->map(fn ($charge) => $charge->paymentLine?->payment)
+            ->filter(fn (?Payment $payment) => $payment?->status === 'posted' && $payment->purchaseOrder)
+            ->sortByDesc('id')
+            ->first();
         $nearestDueDate = $nearestStatement
             ? Carbon::parse($nearestStatement['due_date'])->startOfDay()
             : null;
@@ -545,6 +657,9 @@ class CreditCardController extends Controller
             'amount_due' => $amountDue,
             'nearest_payable_due_date' => $nearestDueDate?->toDateString(),
             'nearest_payable_amount' => $nearestPayableAmount,
+            'source_purchase_order_number' => $sourcePayment?->purchaseOrder?->number,
+            'source_branch_name' => $sourcePayment?->branch?->name
+                ?? $sourcePayment?->purchaseOrder?->branch?->name,
             'next_due_amount' => $nearestPayableAmount,
             'statement_day' => $card->statement_day,
             'due_day' => $card->due_day,

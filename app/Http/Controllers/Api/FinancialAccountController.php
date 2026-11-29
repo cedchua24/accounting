@@ -13,6 +13,7 @@ use App\Models\JournalLine;
 use App\Models\PaymentMethod;
 use App\Services\FinancialAccountLedgerService;
 use App\Services\FinancialTransactionTypeResolver;
+use App\Services\ExternalBranchResolver;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\Rule;
@@ -22,10 +23,14 @@ class FinancialAccountController extends Controller
     public function __construct(
         private FinancialAccountLedgerService $ledgers,
         private FinancialTransactionTypeResolver $transactionTypes,
+        private ExternalBranchResolver $externalBranches,
     ) {}
 
     public function index(Request $request)
     {
+        $externalBranch = $this->externalBranches->fromHeaders($request);
+        $branchId = $externalBranch?->id ?? ($request->filled('branch_id') ? (int) $request->branch_id : null);
+
         $filters = $request->validate([
             'payment_method_id' => [
                 'nullable',
@@ -48,7 +53,7 @@ class FinancialAccountController extends Controller
         ], true);
 
         $accounts = FinancialAccount::with('ownerBranch', 'userAccount', 'accessibleBranches', 'institution', 'chartAccount', 'defaultDebitAccount', 'applications')
-            ->when($request->branch_id, fn ($query, $branch) => $query->availableToBranch((int) $branch))
+            ->when($branchId, fn ($query, $branch) => $query->availableToBranch((int) $branch))
             ->when($request->kind, fn ($query, $kind) => $query->where('kind', $kind))
             ->when($filters['account_holder'] ?? null, fn ($query, $holderId) => $query->where('account_holder', $holderId))
             ->when($paymentMethod, fn ($query, PaymentMethod $method) => $query->whereIn('kind', match ($method->type) {
@@ -189,6 +194,7 @@ class FinancialAccountController extends Controller
                 Rule::exists('transaction_types', 'id')->where('is_active', true),
             ],
             'sort' => ['nullable', Rule::in(['latest', 'oldest'])],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
         ]);
         $dateFrom = $filters['date_from'] ?? $filters['from'] ?? null;
         $dateTo = $filters['date_to'] ?? $filters['to'] ?? null;
@@ -208,7 +214,8 @@ class FinancialAccountController extends Controller
             ->with([
                 'branch', 'transactionType', 'entry.payment.branch', 'entry.payment.counterparty',
                 'entry.payment.purchaseOrder', 'entry.payment.salesInvoice', 'entry.payment.expense',
-                'entry.payment.lines.paymentMethod', 'entry.payment.lines.confirmedBy', 'entry.payment.allocations.obligation',
+                'entry.payment.lines.paymentMethod', 'entry.payment.lines.confirmedBy',
+                'entry.payment.lines.obligationCharges.obligation', 'entry.payment.allocations.obligation',
                 'entry.loanPayment.loan', 'entry.loanPayment.paymentMethod',
                 'entry.financialAccountTransfer.sourceAccount', 'entry.financialAccountTransfer.destinationAccount',
                 'entry.financialAccountAdjustment.adjustmentAccount', 'entry.financialAccountAdjustment.paymentObligation',
@@ -257,7 +264,7 @@ class FinancialAccountController extends Controller
             ->reorder()
             ->selectRaw('COALESCE(SUM(debit), 0) as total_debit, COALESCE(SUM(credit), 0) as total_credit')
             ->first();
-        $movements = $movementQuery->paginate();
+        $movements = $movementQuery->paginate($filters['per_page'] ?? 15);
 
         $movements->through(function (JournalLine $line) use ($financialAccount) {
             $normalCredit = in_array($financialAccount->chartAccount->type, ['liability', 'equity', 'revenue'], true);
@@ -407,6 +414,7 @@ class FinancialAccountController extends Controller
                     'direction' => $payment->direction,
                     'status' => $payment->status,
                     'payment_date' => $payment->payment_date?->toDateString(),
+                    'amount' => $payment->amount,
                     'memo' => $payment->memo,
                 ],
                 'payment_method' => $paymentLine?->paymentMethod,
@@ -418,6 +426,12 @@ class FinancialAccountController extends Controller
                         'id' => $paymentLine->confirmedBy->id,
                         'name' => $paymentLine->confirmedBy->name,
                     ] : null,
+                    'amount' => $paymentLine->amount,
+                    'installment_count' => $paymentLine->installment_count,
+                    'reference' => $paymentLine->reference,
+                    'first_due_date' => $paymentLine?->obligationCharges
+                        ->sortBy('installment_number')
+                        ->first()?->obligation?->due_date?->toDateString(),
                 ] : null,
                 'reference' => $paymentLine?->reference,
                 'counterparty' => $payment->counterparty,

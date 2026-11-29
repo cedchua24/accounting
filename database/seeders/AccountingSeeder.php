@@ -54,7 +54,7 @@ class AccountingSeeder extends Seeder
             ['code' => 'CHEQUE', 'name' => 'Cheque', 'type' => 'cheque', 'creates_obligation' => true],
             ['code' => 'CREDIT_CARD', 'name' => 'Credit Card', 'type' => 'credit_card', 'creates_obligation' => true],
             ['code' => 'E_WALLET', 'name' => 'E-Wallet', 'type' => 'e_wallet', 'creates_obligation' => false],
-            ['code' => 'INTERNAL_CLEARING', 'name' => 'Interbranch Settlement', 'type' => 'other', 'creates_obligation' => false],
+            ['code' => 'INTERNAL_CLEARING', 'name' => 'Interbranch Settlement', 'type' => 'other', 'creates_obligation' => false, 'is_active' => false],
         ] as $method) {
             PaymentMethod::updateOrCreate(['code' => $method['code']], $method + ['is_active' => true]);
         }
