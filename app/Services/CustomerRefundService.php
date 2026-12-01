@@ -5,6 +5,9 @@ namespace App\Services;
 use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\CustomerRefund;
+use App\Models\CustomerPaymentExcessAllocation;
+use App\Models\Expense;
+use App\Models\ExpenseItem;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
 use App\Models\JournalLine;
@@ -20,11 +23,16 @@ class CustomerRefundService
     public function create(array $data, ?int $userId): CustomerRefund
     {
         return DB::transaction(function () use ($data, $userId) {
+            $fromCustomerOrder = isset($data['transaction_id']);
             if (isset($data['transaction_id'])) {
-                $data = $this->customerOrderRefundData(
+                $destination = collect($data)->only([
+                    'recipient_name', 'payout_method', 'destination_institution', 'destination_account_name',
+                    'destination_account_identifier', 'transaction_fee', 'payout_reference', 'reference',
+                ])->all();
+                $data = [...$this->customerOrderRefundData(
                     (int) $data['branch_id'],
                     (int) $data['transaction_id'],
-                );
+                ), ...array_filter($destination, fn ($value) => $value !== null && $value !== '')];
             }
 
             if (! empty($data['idempotency_key'])) {
@@ -36,6 +44,27 @@ class CustomerRefundService
 
             $payment = Payment::query()->lockForUpdate()->findOrFail($data['original_payment_id']);
             $this->assertOriginalPayment($payment);
+            $method = PaymentMethod::findOrFail($data['payment_method_id']);
+            $data['recipient_name'] = trim((string) ($data['recipient_name'] ?? $payment->counterparty?->name ?? '')) ?: null;
+            $data['payout_method'] = $data['payout_method'] ?? $method->type;
+            $data['transaction_fee'] = $data['transaction_fee'] ?? 0;
+            if ($fromCustomerOrder && $data['recipient_name'] === null) {
+                throw ValidationException::withMessages(['recipient_name' => 'Enter the customer who will receive the refund.']);
+            }
+            if ($fromCustomerOrder && $data['payout_method'] !== 'cash'
+                && (trim((string) ($data['destination_institution'] ?? '')) === ''
+                    || trim((string) ($data['destination_account_name'] ?? '')) === ''
+                    || trim((string) ($data['destination_account_identifier'] ?? '')) === '')) {
+                throw ValidationException::withMessages([
+                    'destination_account_identifier' => 'Enter the external bank or wallet, account name, and account or mobile number.',
+                ]);
+            }
+            if ($fromCustomerOrder && $data['payout_method'] !== 'cash'
+                && trim((string) ($data['payout_reference'] ?? '')) === '') {
+                throw ValidationException::withMessages([
+                    'payout_reference' => 'Enter the bank or e-wallet transaction reference number.',
+                ]);
+            }
             $refundAccount = ChartAccount::firstOrCreate(
                 ['code' => 'SALES-RETURNS'],
                 ['name' => 'Sales Returns and Allowances', 'type' => 'revenue', 'is_active' => true]
@@ -70,7 +99,14 @@ class CustomerRefundService
             $this->assertOriginalPayment($payment);
             $alreadyRefunded = CustomerRefund::where('original_payment_id', $payment->id)
                 ->where('status', 'posted')->sum('amount');
-            $refundable = bcsub((string) $payment->amount, (string) $alreadyRefunded, 4);
+            $nonRefundableAllocated = $payment->excessAllocations()
+                ->where('purpose', '!=', CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT)
+                ->sum('amount');
+            $refundable = bcsub(
+                bcsub((string) $payment->amount, (string) $nonRefundableAllocated, 4),
+                (string) $alreadyRefunded,
+                4,
+            );
             if (bccomp((string) $refund->amount, $refundable, 4) === 1) {
                 throw ValidationException::withMessages(['amount' => 'The refund exceeds the remaining refundable payment amount.']);
             }
@@ -78,11 +114,12 @@ class CustomerRefundService
             $account = FinancialAccount::with('chartAccount', 'applications')->lockForUpdate()->findOrFail($refund->financial_account_id);
             $method = PaymentMethod::findOrFail($refund->payment_method_id);
             $this->assertRefundAccount($account, $method, $refund);
+            $totalDisbursement = bcadd((string) $refund->amount, (string) $refund->transaction_fee, 4);
 
             $available = JournalLine::where('chart_account_id', $account->chart_account_id)
                 ->selectRaw('COALESCE(SUM(debit - credit), 0) AS balance')->value('balance');
-            if (bccomp((string) $available, (string) $refund->amount, 4) === -1) {
-                throw ValidationException::withMessages(['amount' => 'The refund exceeds the selected account balance.']);
+            if (bccomp((string) $available, $totalDisbursement, 4) === -1) {
+                throw ValidationException::withMessages(['amount' => 'The refund and transaction fee exceed the selected account balance.']);
             }
 
             $entry = $refund->journalEntries()->create([
@@ -92,7 +129,7 @@ class CustomerRefundService
                 'memo' => $refund->reason,
                 'created_by' => $userId,
             ]);
-            $entry->lines()->createMany([
+            $lines = [
                 [
                     'branch_id' => $refund->branch_id,
                     'chart_account_id' => $refund->refund_account_id,
@@ -104,10 +141,54 @@ class CustomerRefundService
                     'branch_id' => $refund->branch_id,
                     'chart_account_id' => $account->chart_account_id,
                     'counterparty_id' => $refund->customer_id,
-                    'debit' => 0, 'credit' => $refund->amount,
-                    'description' => $method->name.($refund->reference ? ': '.$refund->reference : ''),
+                    'debit' => 0, 'credit' => $totalDisbursement,
+                    'description' => Str::headline($refund->payout_method ?: $method->type)
+                        .($refund->payout_reference ? ': '.$refund->payout_reference : ($refund->reference ? ': '.$refund->reference : '')),
                 ],
-            ]);
+            ];
+            if (bccomp((string) $refund->transaction_fee, '0', 4) === 1) {
+                $feeAccount = ChartAccount::firstOrCreate(
+                    ['code' => 'PAYMENT-FEES'],
+                    ['name' => 'Bank and Payment Processing Fees', 'type' => 'expense', 'is_active' => true]
+                );
+                array_splice($lines, 1, 0, [[
+                    'branch_id' => $refund->branch_id,
+                    'chart_account_id' => $feeAccount->id,
+                    'counterparty_id' => $refund->customer_id,
+                    'debit' => $refund->transaction_fee, 'credit' => 0,
+                    'description' => 'Refund transaction fee'.($refund->destination_institution ? ': '.$refund->destination_institution : ''),
+                ]]);
+
+                $expenseItem = ExpenseItem::query()
+                    ->where('system_key', 'REFUND_TRANSACTION_FEE')
+                    ->where('is_active', true)
+                    ->firstOrFail();
+                Expense::updateOrCreate(
+                    ['source_type' => 'customer_refund_fee', 'source_id' => $refund->id],
+                    [
+                        'branch_id' => $refund->branch_id,
+                        'number' => 'EXP-REFUND-FEE-'.$refund->id,
+                        'payee_id' => null,
+                        'chart_account_id' => $feeAccount->id,
+                        'expense_item_id' => $expenseItem->id,
+                        'financial_account_id' => $account->id,
+                        'expense_date' => $refund->refund_date,
+                        'currency' => $refund->currency,
+                        'amount' => $refund->transaction_fee,
+                        'status' => 'paid',
+                        'description' => 'Transaction fee for customer refund '.$refund->number,
+                        'reference' => $refund->payout_reference ?: ($refund->reference ?: $refund->number),
+                        'approval_status' => 'approved',
+                        'approved_by' => $userId,
+                        'approved_at' => now(),
+                        'is_received' => true,
+                        'received_date' => $refund->refund_date,
+                        'system_generated' => true,
+                        'created_by' => $userId,
+                    ]
+                );
+            }
+            $entry->lines()->createMany($lines);
             $refund->update(['status' => 'posted', 'posted_by' => $userId, 'posted_at' => now()]);
             $this->refreshInvoiceStatus($refund->salesInvoice);
 
@@ -143,6 +224,9 @@ class CustomerRefundService
                 'status' => 'voided', 'voided_by' => $userId,
                 'voided_at' => now(), 'void_reason' => $reason,
             ]);
+            Expense::where('source_type', 'customer_refund_fee')
+                ->where('source_id', $refund->id)
+                ->update(['status' => 'cancelled']);
             $this->refreshInvoiceStatus($refund->salesInvoice);
 
             return $refund->fresh($this->relations());
@@ -151,16 +235,27 @@ class CustomerRefundService
 
     public function refreshInvoiceStatus(SalesInvoice $invoice): void
     {
-        $received = (string) $invoice->payments()->where('status', 'posted')->sum('amount');
+        $received = (string) $invoice->payments()
+            ->where('status', 'posted')
+            ->with('excessAllocations')
+            ->get()
+            ->sum(fn (Payment $payment) => (float) $payment->amount - $payment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount));
         $refunded = (string) $invoice->refunds()->where('status', 'posted')->sum('amount');
         $netSale = max(0, (float) $invoice->total_amount - (float) $refunded);
         $netReceived = max(0, (float) $received - (float) $refunded);
 
-        $status = (float) $refunded >= (float) $invoice->total_amount
-            ? 'refunded'
-            : ((float) $refunded > 0
-                ? 'partially_refunded'
-                : ($netReceived <= 0 ? 'unpaid' : ($netReceived >= $netSale ? 'paid' : 'partially_paid')));
+        // A refund changes the sale total as well as the retained payment. When
+        // the money kept after a refund fully covers the remaining order, the
+        // order is settled and must stay "paid" instead of looking unfinished.
+        if ((float) $refunded >= (float) $invoice->total_amount || $netSale <= 0) {
+            $status = 'refunded';
+        } elseif ($netReceived >= $netSale) {
+            $status = 'paid';
+        } elseif ((float) $refunded > 0) {
+            $status = 'partially_refunded';
+        } else {
+            $status = $netReceived <= 0 ? 'unpaid' : 'partially_paid';
+        }
         $invoice->update(['status' => $status]);
     }
 
@@ -202,14 +297,20 @@ class CustomerRefundService
 
         $payments = $invoice->payments()
             ->where('status', 'posted')
-            ->with(['lines.financialAccount', 'lines.paymentMethod', 'refunds'])
+            ->with(['lines.financialAccount.institution', 'lines.paymentMethod', 'refunds', 'excessAllocations'])
             ->latest('payment_date')
             ->latest('id')
             ->get();
-        $received = $payments->reduce(
-            fn (string $total, Payment $payment) => bcadd($total, (string) $payment->amount, 4),
-            '0.0000',
-        );
+        $received = $payments->reduce(function (string $total, Payment $payment) {
+            $nonRefundableAllocated = $payment->excessAllocations
+                ->where('purpose', '!=', CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT)
+                ->reduce(
+                    fn (string $allocated, CustomerPaymentExcessAllocation $allocation) => bcadd($allocated, (string) $allocation->amount, 4),
+                    '0.0000',
+                );
+
+            return bcadd($total, bcsub((string) $payment->amount, $nonRefundableAllocated, 4), 4);
+        }, '0.0000');
         $refunded = (string) $invoice->refunds()->where('status', 'posted')->sum('amount');
         $netReceived = bcsub($received, $refunded, 4);
         $amount = bcsub($netReceived, (string) $order->total_amount, 4);
@@ -224,8 +325,15 @@ class CustomerRefundService
             $alreadyRefunded = $payment->refunds
                 ->where('status', 'posted')
                 ->sum(fn (CustomerRefund $refund) => (float) $refund->amount);
+            $nonRefundableAllocated = $payment->excessAllocations
+                ->where('purpose', '!=', CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT)
+                ->sum(fn (CustomerPaymentExcessAllocation $allocation) => (float) $allocation->amount);
 
-            return bccomp(bcsub((string) $payment->amount, (string) $alreadyRefunded, 4), $amount, 4) >= 0;
+            return bccomp(
+                bcsub(bcsub((string) $payment->amount, (string) $nonRefundableAllocated, 4), (string) $alreadyRefunded, 4),
+                $amount,
+                4,
+            ) >= 0;
         });
         $line = $payment?->lines->sortByDesc('amount')->first();
 
@@ -242,6 +350,9 @@ class CustomerRefundService
             'refund_date' => now()->toDateString(),
             'currency' => $payment->currency,
             'amount' => $amount,
+            'recipient_name' => $invoice->customer?->name,
+            'destination_institution' => $line->financialAccount->institution?->name
+                ?: $line->paymentMethod->name,
             'reference' => 'ORDER-'.$transactionId,
             'reason' => 'Customer order #'.$transactionId.' refund',
             'post' => true,

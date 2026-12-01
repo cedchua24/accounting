@@ -22,7 +22,7 @@ class PaymentPostingService
                 throw ValidationException::withMessages(['status' => 'Only draft payments can be posted.']);
             }
 
-            $payment->load('lines.financialAccount.chartAccount', 'lines.paymentMethod', 'offsetAccount', 'allocations.obligation');
+            $payment->load('lines.financialAccount.chartAccount', 'lines.paymentMethod', 'offsetAccount', 'allocations.obligation', 'excessAllocations.liabilityAccount');
             $this->assertDocumentBalance($payment);
             $this->assertAllocationBalances($payment);
             $invalidLine = $payment->lines->contains(function ($line) use ($payment) {
@@ -60,14 +60,31 @@ class PaymentPostingService
                 'credit' => $accountIsDebit ? 0 : $line->amount,
                 'description' => $line->paymentMethod->name.($line->reference ? ': '.$line->reference : ''),
             ])->all();
-            $journalLines[] = [
-                'branch_id' => $payment->branch_id,
-                'chart_account_id' => $payment->offset_account_id,
-                'counterparty_id' => $payment->counterparty_id,
-                'debit' => $accountIsDebit ? 0 : $payment->amount,
-                'credit' => $accountIsDebit ? $payment->amount : 0,
-                'description' => 'Payment offset',
-            ];
+            $excessTotal = $payment->excessAllocations->reduce(
+                fn (string $total, $allocation) => bcadd($total, (string) $allocation->amount, 4),
+                '0.0000',
+            );
+            $offsetAmount = bcsub((string) $payment->amount, $excessTotal, 4);
+            if (bccomp($offsetAmount, '0', 4) === 1) {
+                $journalLines[] = [
+                    'branch_id' => $payment->branch_id,
+                    'chart_account_id' => $payment->offset_account_id,
+                    'counterparty_id' => $payment->counterparty_id,
+                    'debit' => $accountIsDebit ? 0 : $offsetAmount,
+                    'credit' => $accountIsDebit ? $offsetAmount : 0,
+                    'description' => 'Payment applied to order',
+                ];
+            }
+            foreach ($payment->excessAllocations as $allocation) {
+                $journalLines[] = [
+                    'branch_id' => $payment->branch_id,
+                    'chart_account_id' => $allocation->liability_account_id,
+                    'counterparty_id' => $payment->counterparty_id,
+                    'debit' => $accountIsDebit ? 0 : $allocation->amount,
+                    'credit' => $accountIsDebit ? $allocation->amount : 0,
+                    'description' => trim(($allocation->provider_name ? $allocation->provider_name.' ' : '').str_replace('_', ' ', $allocation->purpose)),
+                ];
+            }
             $entry->lines()->createMany($journalLines);
 
             $payment->update(['status' => 'posted', 'posted_by' => $userId, 'posted_at' => now()]);
@@ -119,6 +136,7 @@ class PaymentPostingService
             ])->all());
 
             $payment->update(['status' => 'voided', 'voided_by' => $userId, 'voided_at' => now(), 'void_reason' => $reason]);
+            $this->refreshExcessAllocationSettlements($payment);
             Cheque::where('payment_id', $payment->id)
                 ->whereIn('status', Cheque::OUTSTANDING_STATUSES)
                 ->update(['status' => 'cancelled', 'notes' => $reason]);
@@ -173,8 +191,15 @@ class PaymentPostingService
         }
 
         $total = $payment->type === 'expense' ? $document->amount : $document->total_amount;
-        $paid = $document->payments()->where('status', 'posted')->sum('amount');
-        if (in_array($document->status, ['paid', 'refunded', 'cancelled']) || (float) $payment->amount > (float) $total - (float) $paid) {
+        $paid = $payment->type === 'customer'
+            ? $document->payments()->where('status', 'posted')->with('excessAllocations')->get()->sum(
+                fn (Payment $postedPayment) => (float) $postedPayment->amount - $postedPayment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount)
+            )
+            : $document->payments()->where('status', 'posted')->sum('amount');
+        $currentAmount = $payment->type === 'customer'
+            ? (float) $payment->amount - $payment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount)
+            : (float) $payment->amount;
+        if (in_array($document->status, ['paid', 'refunded', 'cancelled']) || $currentAmount > (float) $total - (float) $paid) {
             throw ValidationException::withMessages(['amount' => 'The payment exceeds the current payable balance.']);
         }
     }
@@ -208,8 +233,28 @@ class PaymentPostingService
         }
     }
 
+    private function refreshExcessAllocationSettlements(Payment $payment): void
+    {
+        foreach ($payment->excessAllocationSettlements()->with('allocation')->get() as $settlement) {
+            $allocation = $settlement->allocation;
+            $settledAmount = $allocation->settlements()
+                ->whereHas('payment', fn ($query) => $query->where('status', 'posted'))
+                ->sum('amount');
+            $status = bccomp((string) $settledAmount, '0', 4) === 0
+                ? 'held'
+                : (bccomp((string) $settledAmount, (string) $allocation->amount, 4) >= 0
+                    ? 'settled'
+                    : 'partially_settled');
+
+            $allocation->update([
+                'settled_amount' => $settledAmount,
+                'status' => $status,
+            ]);
+        }
+    }
+
     private function relations(): array
     {
-        return ['branch', 'lines.financialAccount.institution', 'lines.financialAccount.ownerBranch', 'lines.financialAccount.chartAccount', 'lines.paymentMethod', 'lines.obligationCharges.obligation', 'counterparty', 'salesInvoice', 'purchaseOrder', 'expense', 'offsetAccount', 'allocations.obligation', 'journalEntries.lines.chartAccount'];
+        return ['branch', 'lines.financialAccount.institution', 'lines.financialAccount.ownerBranch', 'lines.financialAccount.chartAccount', 'lines.paymentMethod', 'lines.obligationCharges.obligation', 'counterparty', 'salesInvoice', 'purchaseOrder', 'expense', 'offsetAccount', 'allocations.obligation', 'excessAllocations.liabilityAccount', 'excessAllocationSettlements.allocation', 'journalEntries.lines.chartAccount'];
     }
 }

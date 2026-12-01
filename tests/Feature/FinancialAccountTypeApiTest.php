@@ -26,7 +26,7 @@ class FinancialAccountTypeApiTest extends TestCase
             ->assertJsonPath('0.requires_account_number', false)
             ->assertJsonPath('0.supports_incoming', true)
             ->assertJsonPath('0.supports_outgoing', true)
-            ->assertJsonCount(4, '0.allowed_applications')
+            ->assertJsonCount(5, '0.allowed_applications')
             ->assertJsonPath('4.code', 'credit_card')
             ->assertJsonPath('4.accounting_type', 'liability')
             ->assertJsonPath('4.normal_balance', 'credit')

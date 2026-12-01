@@ -31,6 +31,11 @@ class StoreIntegratedCustomerPaymentRequest extends FormRequest
             'currency' => ['required', 'string', 'size:3'],
             'reference' => ['nullable', 'string', 'max:100'],
             'idempotency_key' => ['required', 'uuid'],
+            'excess_allocations' => ['sometimes', 'array', 'max:10'],
+            'excess_allocations.*.purpose' => ['required', Rule::in(['delivery_fee', 'refundable_overpayment', 'other'])],
+            'excess_allocations.*.provider_name' => ['nullable', 'string', 'max:120'],
+            'excess_allocations.*.amount' => ['required', 'numeric', 'gt:0'],
+            'excess_allocations.*.notes' => ['nullable', 'string', 'max:1000'],
         ];
     }
 

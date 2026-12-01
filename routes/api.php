@@ -9,6 +9,7 @@ use App\Http\Controllers\Api\CollectionController;
 use App\Http\Controllers\Api\CounterpartyController;
 use App\Http\Controllers\Api\CreditCardController;
 use App\Http\Controllers\Api\CustomerPaymentReconciliationController;
+use App\Http\Controllers\Api\CustomerPaymentExcessAllocationController;
 use App\Http\Controllers\Api\CustomerRefundController;
 use App\Http\Controllers\Api\DashboardController;
 use App\Http\Controllers\Api\EndOfDaySettlementController;
@@ -60,6 +61,7 @@ Route::post('/integrations/bakingstore/session', [AuthController::class, 'exchan
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::post('/logout', [AuthController::class, 'logout']);
+    Route::get('/integrations/shop-branches', [ShopBranchController::class, 'index']);
     Route::get('/integrations/shop-branch', [ShopBranchController::class, 'show']);
     Route::get('/collections', [CollectionController::class, 'index']);
     Route::get('/dashboard/total-cash-balance', [DashboardController::class, 'totalCashBalance']);
@@ -187,6 +189,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/shopOrderTransaction/fetchOnlineShopOrderRefundTransactionListV2', [IntegratedCustomerOrderController::class, 'refundCandidates']);
     Route::get('/integrations/customer-payment-report', [IntegratedCustomerOrderController::class, 'paymentReport']);
     Route::post('/integrations/customer-order/payments', [IntegratedCustomerOrderController::class, 'store']);
+    Route::get('/customer-payment-excess-allocations', [CustomerPaymentExcessAllocationController::class, 'index']);
+    Route::get('/customer-payment-excess-allocations/{customerPaymentExcessAllocation}/settlement-options', [CustomerPaymentExcessAllocationController::class, 'settlementOptions']);
+    Route::post('/customer-payment-excess-allocations/{customerPaymentExcessAllocation}/settlements', [CustomerPaymentExcessAllocationController::class, 'settle']);
     Route::get('/integrations/purchase-order', [IntegratedPurchaseOrderController::class, 'show']);
     Route::post('/integrations/purchase-orders/summaries', [IntegratedPurchaseOrderController::class, 'summaries']);
     Route::post('/integrations/purchase-order/payments', [IntegratedPurchaseOrderController::class, 'store']);

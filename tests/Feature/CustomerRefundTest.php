@@ -8,6 +8,7 @@ use App\Models\FinancialAccountApplication;
 use App\Models\PaymentMethod;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -52,12 +53,13 @@ class CustomerRefundTest extends TestCase
             'idempotency_key' => (string) Str::uuid(), 'post' => true,
         ])->assertCreated()->assertJsonPath('status', 'posted');
 
-        $this->assertDatabaseHas('sales_invoices', ['id' => $invoiceId, 'status' => 'partially_refunded']);
+        $this->assertDatabaseHas('sales_invoices', ['id' => $invoiceId, 'status' => 'paid']);
         $this->assertDatabaseHas('journal_lines', [
             'chart_account_id' => $cashLedger->id, 'debit' => 0, 'credit' => 500,
         ]);
         $this->getJson('/api/integrations/customer-order?source=bakingstore-branch-1&external_order_id=901')
             ->assertOk()
+            ->assertJsonPath('invoice.status', 'paid')
             ->assertJsonPath('original_total', '1000.0000')
             ->assertJsonPath('total_received', '1000.0000')
             ->assertJsonPath('total_refunded', '500.0000')
@@ -95,6 +97,7 @@ class CustomerRefundTest extends TestCase
         $this->assertDatabaseHas('sales_invoices', ['id' => $invoiceId, 'status' => 'refunded']);
         $this->getJson('/api/integrations/customer-order?source=bakingstore-branch-1&external_order_id=901')
             ->assertOk()
+            ->assertJsonPath('invoice.status', 'refunded')
             ->assertJsonPath('total_refunded', '1000.0000')
             ->assertJsonPath('net_total', '0.0000')
             ->assertJsonPath('total_payment', '0.0000')
@@ -113,7 +116,7 @@ class CustomerRefundTest extends TestCase
 
         $this->postJson('/api/customer-refunds/'.$full->json('id').'/void', ['reason' => 'Return was cancelled'])
             ->assertOk()->assertJsonPath('status', 'voided');
-        $this->assertDatabaseHas('sales_invoices', ['id' => $invoiceId, 'status' => 'partially_refunded']);
+        $this->assertDatabaseHas('sales_invoices', ['id' => $invoiceId, 'status' => 'paid']);
         $this->assertDatabaseHas('journal_entries', [
             'customer_refund_id' => $full->json('id'), 'kind' => 'customer_refund_reversal',
         ]);
@@ -126,6 +129,7 @@ class CustomerRefundTest extends TestCase
     public function test_refunds_support_cash_bank_transfer_and_e_wallet_methods(): void
     {
         Sanctum::actingAs(User::factory()->create());
+        $feeRefundId = null;
 
         foreach ([
             ['cash', 'cash', 'CASH'],
@@ -173,19 +177,82 @@ class CustomerRefundTest extends TestCase
                 'idempotency_key' => (string) Str::uuid(),
             ])->assertCreated();
 
-            $this->postJson('/api/customer-refunds', [
+            $destinationAccount = $methodType === 'cash' ? null : '09171234'.str_pad((string) $index, 3, '0', STR_PAD_LEFT);
+            $transactionFee = $methodType === 'bank_transfer' ? 12.50 : 0;
+            $refund = $this->postJson('/api/customer-refunds', [
                 'original_payment_id' => $payment->json('data.0.id'),
                 'financial_account_id' => $account->id,
                 'payment_method_id' => $method->id,
                 'refund_date' => '2026-10-21',
                 'currency' => 'PHP',
                 'amount' => 250,
+                'recipient_name' => 'Customer '.$suffix,
+                'payout_method' => $methodType,
+                'destination_institution' => $methodType === 'cash' ? null : $suffix,
+                'destination_account_name' => $methodType === 'cash' ? null : 'Customer '.$suffix,
+                'destination_account_identifier' => $destinationAccount,
+                'transaction_fee' => $transactionFee,
+                'payout_reference' => $methodType === 'cash' ? null : 'PAYOUT-'.$suffix.'-001',
                 'reason' => 'Customer refund via '.$methodType,
                 'post' => true,
             ])->assertCreated()
                 ->assertJsonPath('status', 'posted')
+                ->assertJsonPath('recipient_name', 'Customer '.$suffix)
+                ->assertJsonPath('payout_method', $methodType)
+                ->assertJsonPath('transaction_fee', number_format($transactionFee, 4, '.', ''))
+                ->assertJsonPath('payout_reference', $methodType === 'cash' ? null : 'PAYOUT-'.$suffix.'-001')
                 ->assertJsonPath('payment_method.type', $methodType);
+
+            if ($destinationAccount !== null) {
+                $refund->assertJsonPath('masked_destination_account', '•••• '.substr($destinationAccount, -4))
+                    ->assertJsonMissingPath('destination_account_identifier');
+                $this->assertNotSame(
+                    $destinationAccount,
+                    DB::table('customer_refunds')->where('id', $refund->json('id'))->value('destination_account_identifier')
+                );
+            }
+            if ($transactionFee > 0) {
+                $feeRefundId = $refund->json('id');
+                $this->assertDatabaseHas('journal_lines', [
+                    'chart_account_id' => ChartAccount::where('code', 'PAYMENT-FEES')->value('id'),
+                    'debit' => $transactionFee,
+                    'credit' => 0,
+                ]);
+                $this->assertDatabaseHas('journal_lines', [
+                    'chart_account_id' => $account->chart_account_id,
+                    'debit' => 0,
+                    'credit' => 262.50,
+                ]);
+                $this->assertDatabaseHas('expense_categories', [
+                    'code' => 'REFUND_FEES',
+                    'name' => 'Refund Transaction Fees',
+                    'is_active' => true,
+                ]);
+                $this->assertDatabaseHas('expense_items', [
+                    'system_key' => 'REFUND_TRANSACTION_FEE',
+                    'name' => 'Customer Refund Transaction Fee',
+                    'is_active' => true,
+                ]);
+                $this->assertDatabaseHas('expenses', [
+                    'source_type' => 'customer_refund_fee',
+                    'source_id' => $feeRefundId,
+                    'financial_account_id' => $account->id,
+                    'amount' => $transactionFee,
+                    'reference' => 'PAYOUT-'.$suffix.'-001',
+                    'status' => 'paid',
+                    'system_generated' => true,
+                ]);
+            }
         }
+
+        $this->postJson("/api/customer-refunds/{$feeRefundId}/void", ['reason' => 'Refund cancelled'])
+            ->assertOk()
+            ->assertJsonPath('status', 'voided');
+        $this->assertDatabaseHas('expenses', [
+            'source_type' => 'customer_refund_fee',
+            'source_id' => $feeRefundId,
+            'status' => 'cancelled',
+        ]);
     }
 
     public function test_refund_rejects_a_method_that_does_not_match_the_funding_account(): void

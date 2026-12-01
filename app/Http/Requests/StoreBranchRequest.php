@@ -3,10 +3,19 @@
 namespace App\Http\Requests;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Str;
 use Illuminate\Validation\Rule;
 
 class StoreBranchRequest extends FormRequest
 {
+    protected function prepareForValidation(): void
+    {
+        $this->merge([
+            'code' => Str::upper(trim((string) $this->input('code'))),
+            'name' => Str::upper(trim((string) $this->input('name'))),
+        ]);
+    }
+
     /**
      * Determine if the user is authorized to make this request.
      */

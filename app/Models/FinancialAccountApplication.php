@@ -26,6 +26,8 @@ class FinancialAccountApplication extends Model
 
     public const CUSTOMER_REFUND = 'customer_refund';
 
+    public const DELIVERY_PROVIDER_PAYMENT = 'delivery_provider_payment';
+
     public const INTERBRANCH_SETTLEMENT = 'interbranch_settlement';
 
     public const END_OF_DAY_SETTLEMENT = 'end_of_day_settlement';
@@ -49,6 +51,7 @@ class FinancialAccountApplication extends Model
             self::PURCHASE_ORDER_PAYMENT,
             self::EXPENSE_PAYMENT,
             self::CUSTOMER_REFUND,
+            self::DELIVERY_PROVIDER_PAYMENT,
         ];
     }
 
@@ -84,6 +87,8 @@ class FinancialAccountApplication extends Model
             'expense_payments' => self::EXPENSE_PAYMENT,
             'loan_payments' => self::LOAN_PAYMENT,
             'customer_refunds' => self::CUSTOMER_REFUND,
+            'delivery_provider_payments' => self::DELIVERY_PROVIDER_PAYMENT,
+            'delivery_fee_payments' => self::DELIVERY_PROVIDER_PAYMENT,
             'interbranch_settlements' => self::INTERBRANCH_SETTLEMENT,
             'end_of_day_settlements' => self::END_OF_DAY_SETTLEMENT,
             'account_transfers' => self::ACCOUNT_TRANSFER,

@@ -6,6 +6,7 @@ use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\Counterparty;
 use App\Models\CustomerRefund;
+use App\Models\CustomerPaymentExcessAllocation;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
 use App\Models\Payment;
@@ -44,11 +45,11 @@ class IntegratedCustomerOrderService
                 'legacy_source' => $data['source'].'.shop_order_transaction',
                 'legacy_id' => $data['external_order_id'],
             ]);
-            $paid = $invoice->exists ? (float) $invoice->payments()->where('status', 'posted')->sum('amount') : 0;
+            $paid = $invoice->exists ? $this->appliedOrderPayments($invoice) : '0.0000';
             if ($invoice->exists && in_array($invoice->status, ['paid', 'refunded', 'cancelled'], true)) {
                 throw ValidationException::withMessages(['external_order_id' => 'This central customer order is already closed.']);
             }
-            if ((float) $data['order_total'] < $paid) {
+            if (bccomp((string) $data['order_total'], $paid, 4) === -1) {
                 throw ValidationException::withMessages(['order_total' => 'The updated order total is below its posted payments.']);
             }
             $invoice->fill([
@@ -62,9 +63,27 @@ class IntegratedCustomerOrderService
             $account = FinancialAccount::with('applications', 'chartAccount')->findOrFail($data['financial_account_id']);
             $method = PaymentMethod::findOrFail($data['payment_method_id']);
             $this->assertPaymentSelection($account, $method, $branch, $data['currency']);
-            $balance = bcsub((string) $invoice->total_amount, (string) $paid, 4);
-            if (bccomp((string) $data['amount'], $balance, 4) === 1) {
-                throw ValidationException::withMessages(['amount' => 'The payment exceeds the central order balance.']);
+            $excessAllocations = collect($data['excess_allocations'] ?? []);
+            $excessTotal = $excessAllocations->reduce(
+                fn (string $total, array $allocation) => bcadd($total, (string) $allocation['amount'], 4),
+                '0.0000',
+            );
+            $orderApplied = bcsub((string) $data['amount'], $excessTotal, 4);
+            $balance = bcsub((string) $invoice->total_amount, $paid, 4);
+
+            if (bccomp($excessTotal, (string) $data['amount'], 4) === 1 || bccomp($orderApplied, '0', 4) !== 1) {
+                throw ValidationException::withMessages(['excess_allocations' => 'Excess-purpose allocations must leave a positive amount for the customer order.']);
+            }
+            if (bccomp($orderApplied, $balance, 4) === 1) {
+                throw ValidationException::withMessages(['amount' => 'Allocate the amount above the order balance to a valid purpose.']);
+            }
+            foreach ($excessAllocations as $allocation) {
+                if ($allocation['purpose'] === CustomerPaymentExcessAllocation::PURPOSE_DELIVERY_FEE
+                    && blank($allocation['provider_name'] ?? null)) {
+                    throw ValidationException::withMessages([
+                        'excess_allocations' => 'Name the delivery provider for a delivery-fee allocation.',
+                    ]);
+                }
             }
 
             $payment = Payment::create([
@@ -80,6 +99,27 @@ class IntegratedCustomerOrderService
                 'financial_account_id' => $account->id, 'payment_method_id' => $method->id,
                 'amount' => $data['amount'], 'reference' => $data['reference'] ?? null,
             ]);
+            foreach ($excessAllocations as $allocation) {
+                [$accountCode, $accountName] = match ($allocation['purpose']) {
+                    CustomerPaymentExcessAllocation::PURPOSE_DELIVERY_FEE => ['DELIVERY-FEES-PAYABLE', 'Delivery Fees Payable'],
+                    CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT => ['CUSTOMER-REFUNDS-PAYABLE', 'Customer Refunds Payable'],
+                    default => ['CUSTOMER-FUNDS-PAYABLE', 'Other Customer Funds Payable'],
+                };
+                $liabilityAccount = ChartAccount::firstOrCreate(
+                    ['code' => $accountCode],
+                    ['name' => $accountName, 'type' => 'liability', 'is_active' => true],
+                );
+                $payment->excessAllocations()->create([
+                    'sales_invoice_id' => $invoice->id,
+                    'liability_account_id' => $liabilityAccount->id,
+                    'purpose' => $allocation['purpose'],
+                    'provider_name' => $allocation['provider_name'] ?? null,
+                    'amount' => $allocation['amount'],
+                    'currency' => $data['currency'],
+                    'status' => 'held',
+                    'notes' => $allocation['notes'] ?? null,
+                ]);
+            }
             $this->posting->post($payment, $userId);
 
             return $this->summary($invoice->fresh());
@@ -122,7 +162,9 @@ class IntegratedCustomerOrderService
             ->where('legacy_source', $source.'.shop_order_transaction')
             ->whereIn('legacy_id', $shopOrders->keys())
             ->with([
-                'payments' => fn ($query) => $query->where('status', 'posted'),
+                'customer', 'branch',
+                'payments' => fn ($query) => $query->where('status', 'posted')
+                    ->with('excessAllocations', 'lines.financialAccount.institution', 'lines.paymentMethod'),
                 'refunds' => fn ($query) => $query->where('status', 'posted'),
             ])
             ->get()
@@ -132,11 +174,17 @@ class IntegratedCustomerOrderService
                     fn (string $total, Payment $payment) => bcadd($total, (string) $payment->amount, 4),
                     '0.0000',
                 );
+                $nonRefundableAllocated = $invoice->payments->flatMap->excessAllocations
+                    ->reject(fn (CustomerPaymentExcessAllocation $allocation) => $allocation->purpose === CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT)
+                    ->reduce(
+                        fn (string $total, CustomerPaymentExcessAllocation $allocation) => bcadd($total, (string) $allocation->amount, 4),
+                        '0.0000',
+                    );
                 $refunded = $invoice->refunds->reduce(
                     fn (string $total, CustomerRefund $refund) => bcadd($total, (string) $refund->amount, 4),
                     '0.0000',
                 );
-                $totalAccount = bcsub($received, $refunded, 4);
+                $totalAccount = bcsub(bcsub($received, $nonRefundableAllocated, 4), $refunded, 4);
                 // Keep money as decimal strings so large values and fractions are
                 // compared without passing through floating-point arithmetic.
                 $totalAmount = bcadd((string) $order['order_total'], '0', 4);
@@ -146,6 +194,7 @@ class IntegratedCustomerOrderService
                 }
 
                 $payment = $invoice->payments->sortByDesc('id')->first();
+                $line = $payment?->lines->sortByDesc('amount')->first();
 
                 return [
                     'transaction_id' => (int) $invoice->legacy_id,
@@ -157,6 +206,17 @@ class IntegratedCustomerOrderService
                     'total_refunded' => $refunded,
                     'sales_invoice_id' => $invoice->id,
                     'original_payment_id' => $payment?->id,
+                    'customer_id' => $invoice->customer_id,
+                    'customer_name' => $invoice->customer?->name,
+                    'branch_id' => $invoice->branch_id,
+                    'branch_name' => $invoice->branch?->display_name ?: $invoice->branch?->name,
+                    'financial_account_id' => $line?->financial_account_id,
+                    'financial_account_name' => $line?->financialAccount?->name,
+                    'financial_institution_name' => $line?->financialAccount?->institution?->name,
+                    'financial_account_number' => $line?->financialAccount?->masked_account_number,
+                    'payment_method_id' => $line?->payment_method_id,
+                    'payment_method_name' => $line?->paymentMethod?->name,
+                    'payment_method_type' => $line?->paymentMethod?->type,
                 ];
             })
             ->filter()
@@ -417,13 +477,20 @@ class IntegratedCustomerOrderService
     {
         $invoice->loadMissing($this->summaryRelations());
         $received = $invoice->payments->where('status', 'posted')->sum(fn ($payment) => (float) $payment->amount);
+        $excessCollected = $invoice->payments->where('status', 'posted')->sum(
+            fn ($payment) => $payment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount)
+        );
+        $orderReceived = max(0, $received - $excessCollected);
         $refunded = $invoice->refunds->where('status', 'posted')->sum(fn ($refund) => (float) $refund->amount);
-        $netReceived = max(0, $received - $refunded);
+        $netReceived = max(0, $orderReceived - $refunded);
         $netTotal = max(0, (float) $invoice->total_amount - $refunded);
         $invoice->payments->each(function ($payment) {
             $refunded = $payment->refunds->where('status', 'posted')->sum(fn ($refund) => (float) $refund->amount);
+            $nonRefundableAllocated = $payment->excessAllocations
+                ->where('purpose', '!=', CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT)
+                ->sum(fn ($allocation) => (float) $allocation->amount);
             $payment->setAttribute('refunded_amount', number_format($refunded, 4, '.', ''));
-            $payment->setAttribute('refundable_amount', number_format(max(0, (float) $payment->amount - $refunded), 4, '.', ''));
+            $payment->setAttribute('refundable_amount', number_format(max(0, (float) $payment->amount - $nonRefundableAllocated - $refunded), 4, '.', ''));
         });
 
         $paymentEntries = $invoice->payments
@@ -444,6 +511,7 @@ class IntegratedCustomerOrderService
                     'gross_amount' => number_format((float) $payment->amount, 4, '.', ''),
                     'status' => $payment->status,
                     'reference' => $line?->reference,
+                    'excess_allocations' => $payment->excessAllocations->values(),
                     'financial_account' => $line?->financialAccount,
                     'payment_method' => $line?->paymentMethod,
                 ];
@@ -479,9 +547,11 @@ class IntegratedCustomerOrderService
             'refunds' => $invoice->refunds->values(),
             'original_total' => number_format((float) $invoice->total_amount, 4, '.', ''),
             'total_received' => number_format($received, 4, '.', ''),
+            'order_payment' => number_format($orderReceived, 4, '.', ''),
+            'excess_allocated' => number_format($excessCollected, 4, '.', ''),
             'total_refunded' => number_format($refunded, 4, '.', ''),
             'net_total' => number_format($netTotal, 4, '.', ''),
-            'total_payment' => number_format($netReceived, 4, '.', ''),
+            'total_payment' => number_format(max(0, $received - $refunded), 4, '.', ''),
             'balance' => number_format(max(0, $netTotal - $netReceived), 4, '.', ''),
         ];
     }
@@ -490,9 +560,25 @@ class IntegratedCustomerOrderService
     {
         return [
             'branch', 'customer',
-            'payments' => fn ($query) => $query->with('lines.financialAccount.institution', 'lines.paymentMethod', 'refunds')->latest('payment_date')->latest('id'),
+            'payments' => fn ($query) => $query->with('lines.financialAccount.institution', 'lines.paymentMethod', 'refunds', 'excessAllocations.liabilityAccount')->latest('payment_date')->latest('id'),
             'refunds' => fn ($query) => $query->with('financialAccount.institution', 'paymentMethod', 'originalPayment')->latest('refund_date')->latest('id'),
         ];
+    }
+
+    private function appliedOrderPayments(SalesInvoice $invoice): string
+    {
+        return $invoice->payments()
+            ->where('status', 'posted')
+            ->with('excessAllocations')
+            ->get()
+            ->reduce(function (string $total, Payment $payment): string {
+                $excess = $payment->excessAllocations->reduce(
+                    fn (string $allocationTotal, CustomerPaymentExcessAllocation $allocation) => bcadd($allocationTotal, (string) $allocation->amount, 4),
+                    '0.0000',
+                );
+
+                return bcadd($total, bcsub((string) $payment->amount, $excess, 4), 4);
+            }, '0.0000');
     }
 
     private function sourceCode(string $prefix, string $source, int $id): string

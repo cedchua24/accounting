@@ -89,20 +89,28 @@ class IntegratedCustomerOrderTest extends TestCase
                 ->assertJsonPath('data.0.transaction_id', 900)
                 ->assertJsonPath('data.0.total_amount', '400.0000')
                 ->assertJsonPath('data.0.total_account', '500.0000')
-                ->assertJsonPath('data.0.refund_amount', '100.0000');
+                ->assertJsonPath('data.0.refund_amount', '100.0000')
+                ->assertJsonPath('data.0.customer_name', 'Juan Customer')
+                ->assertJsonPath('data.0.payment_method_name', 'Cash')
+                ->assertJsonPath('data.0.financial_account_name', 'Cash Store');
 
             $refund = $this->postJson('/api/customer-refunds', [
                 'branch_id' => $paymentResponse->json('invoice.branch_id'),
                 'transaction_id' => 900,
+                'recipient_name' => 'Juan Customer',
+                'reference' => 'CASH-REFUND-900',
             ])->assertCreated()
                 ->assertJsonPath('status', 'posted')
                 ->assertJsonPath('amount', '100.0000')
+                ->assertJsonPath('recipient_name', 'Juan Customer')
                 ->assertJsonPath('original_payment_id', $paymentResponse->json('data.0.id'));
 
             $this->assertDatabaseHas('customer_refunds', [
                 'id' => $refund->json('id'),
                 'branch_id' => $paymentResponse->json('invoice.branch_id'),
                 'amount' => 100,
+                'recipient_name' => 'Juan Customer',
+                'reference' => 'CASH-REFUND-900',
                 'status' => 'posted',
             ]);
             $this->postJson('/api/customer-refunds', [
@@ -181,6 +189,9 @@ class IntegratedCustomerOrderTest extends TestCase
             ->assertJsonPath('data.0.total_account', '500.0000')
             ->assertJsonPath('data.0.refund_amount', '100.0000')
             ->assertJsonPath('data.0.total_refunded', '0.0000')
+            ->assertJsonPath('data.0.customer_name', 'Juan Customer')
+            ->assertJsonPath('data.0.payment_method_name', 'Cash')
+            ->assertJsonPath('data.0.financial_account_name', 'Cash Store')
             ->assertJsonPath('data.0.original_payment_id', $paymentId);
 
         $this->postJson('/api/shopOrderTransaction/fetchOnlineShopOrderRefundTransactionListV2', $refundCandidatePayload)
@@ -231,5 +242,168 @@ class IntegratedCustomerOrderTest extends TestCase
             ->assertOk();
         $this->getJson('/api/integrations/customer-order?source=bakingstore-branch-1&external_order_id=900')
             ->assertOk()->assertJsonPath('total_payment', '0.0000')->assertJsonPath('balance', '950.0000');
+    }
+
+    public function test_customer_payment_can_allocate_amount_above_order_total_to_lalamove_payable(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $gCashLedger = ChartAccount::create(['code' => '1001', 'name' => 'GCash Funds', 'type' => 'asset']);
+        $gCashAccount = FinancialAccount::create([
+            'name' => 'GCash Commonwealth', 'kind' => 'e_wallet', 'currency' => 'PHP',
+            'chart_account_id' => $gCashLedger->id, 'is_company_wide' => true,
+            'usable_for_receipts' => true, 'usable_for_payments' => true,
+        ]);
+        $gCashAccount->applications()->create([
+            'application' => FinancialAccountApplication::CUSTOMER_RECEIPT,
+            'source' => 'manual',
+        ]);
+        $gCashMethod = PaymentMethod::create(['code' => 'GCASH', 'name' => 'GCash', 'type' => 'e_wallet']);
+        $bdoLedger = ChartAccount::create(['code' => '1002', 'name' => 'BDO Bank', 'type' => 'asset']);
+        $bdoAccount = FinancialAccount::create([
+            'name' => 'BDO Business Account', 'kind' => 'bank_account', 'currency' => 'PHP',
+            'chart_account_id' => $bdoLedger->id, 'is_company_wide' => true,
+            'usable_for_receipts' => true, 'usable_for_payments' => true,
+        ]);
+        $bdoAccount->applications()->create([
+            'application' => FinancialAccountApplication::DELIVERY_PROVIDER_PAYMENT,
+            'source' => 'manual',
+        ]);
+        $bankMethod = PaymentMethod::create(['code' => 'BANK', 'name' => 'Bank transfer', 'type' => 'bank_transfer']);
+        $chequeMethod = PaymentMethod::create([
+            'code' => 'CHEQUE',
+            'name' => 'Cheque',
+            'type' => 'cheque',
+            'creates_obligation' => true,
+        ]);
+
+        $response = $this->postJson('/api/integrations/customer-order/payments', [
+            'source' => 'bakingstore-branch-1',
+            'external_branch_id' => 2, 'branch_name' => 'MDR COMMONWEALTH',
+            'external_customer_id' => 15, 'customer_name' => 'Juan Customer',
+            'external_order_id' => 901, 'order_date' => '2026-11-30', 'order_total' => 2540,
+            'financial_account_id' => $gCashAccount->id, 'payment_method_id' => $gCashMethod->id,
+            'payment_date' => '2026-11-30', 'amount' => 3000, 'currency' => 'PHP',
+            'idempotency_key' => (string) Str::uuid(),
+            'excess_allocations' => [[
+                'purpose' => 'delivery_fee',
+                'provider_name' => 'LALAMOVE',
+                'amount' => 460,
+                'notes' => 'Delivery fee collected from customer',
+            ]],
+        ])->assertCreated()
+            ->assertJsonPath('total_received', '3000.0000')
+            ->assertJsonPath('order_payment', '2540.0000')
+            ->assertJsonPath('excess_allocated', '460.0000')
+            ->assertJsonPath('balance', '0.0000')
+            ->assertJsonPath('data.0.excess_allocations.0.purpose', 'delivery_fee')
+            ->assertJsonPath('data.0.excess_allocations.0.provider_name', 'LALAMOVE');
+
+        $paymentId = $response->json('data.0.id');
+        $this->assertDatabaseHas('customer_payment_excess_allocations', [
+            'payment_id' => $paymentId,
+            'purpose' => 'delivery_fee',
+            'provider_name' => 'LALAMOVE',
+            'amount' => 460,
+            'status' => 'held',
+        ]);
+        $this->assertDatabaseHas('chart_accounts', [
+            'code' => 'DELIVERY-FEES-PAYABLE',
+            'type' => 'liability',
+        ]);
+
+        $journalEntryId = DB::table('journal_entries')->where('payment_id', $paymentId)->value('id');
+        $this->assertDatabaseHas('journal_lines', [
+            'journal_entry_id' => $journalEntryId,
+            'chart_account_id' => $gCashLedger->id,
+            'debit' => 3000,
+            'credit' => 0,
+        ]);
+        $this->assertDatabaseHas('journal_lines', [
+            'journal_entry_id' => $journalEntryId,
+            'chart_account_id' => ChartAccount::where('code', 'AR-TRADE')->value('id'),
+            'debit' => 0,
+            'credit' => 2540,
+        ]);
+        $this->assertDatabaseHas('journal_lines', [
+            'journal_entry_id' => $journalEntryId,
+            'chart_account_id' => ChartAccount::where('code', 'DELIVERY-FEES-PAYABLE')->value('id'),
+            'debit' => 0,
+            'credit' => 460,
+        ]);
+
+        $this->postJson('/api/integrations/customer-orders/refund-candidates', [
+            'source' => 'bakingstore-branch-1',
+            'orders' => [[
+                'external_order_id' => 901,
+                'order_date' => '2026-11-30',
+                'order_total' => 2540,
+            ]],
+        ])->assertOk()
+            ->assertJsonPath('total_count', 0)
+            ->assertJsonCount(0, 'data');
+
+        $this->postJson('/api/customer-refunds', [
+            'branch_id' => $response->json('invoice.branch_id'),
+            'transaction_id' => 901,
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('transaction_id');
+
+        $allocationId = DB::table('customer_payment_excess_allocations')
+            ->where('payment_id', $paymentId)
+            ->value('id');
+        $this->getJson("/api/customer-payment-excess-allocations/{$allocationId}/settlement-options")
+            ->assertOk()
+            ->assertJsonPath('payment_methods.0.id', $bankMethod->id)
+            ->assertJsonPath('financial_accounts.0.id', $bdoAccount->id)
+            ->assertJsonCount(2, 'payment_methods')
+            ->assertJsonMissing(['id' => $chequeMethod->id, 'type' => 'cheque'])
+            ->assertJsonCount(1, 'financial_accounts');
+        $settlement = $this->postJson("/api/customer-payment-excess-allocations/{$allocationId}/settlements", [
+            'financial_account_id' => $bdoAccount->id,
+            'payment_method_id' => $bankMethod->id,
+            'amount' => 460,
+            'payment_date' => '2026-11-30',
+            'reference' => 'BDO-LALAMOVE-901',
+            'notes' => 'Paid delivery rider',
+            'idempotency_key' => (string) Str::uuid(),
+        ])->assertCreated()
+            ->assertJsonPath('amount', '460.0000')
+            ->assertJsonPath('payment.direction', 'outflow')
+            ->assertJsonPath('payment.lines.0.financial_account.name', 'BDO Business Account')
+            ->assertJsonPath('payment.lines.0.payment_method.name', 'Bank transfer');
+
+        $settlementPaymentId = $settlement->json('payment_id');
+        $this->assertDatabaseHas('customer_payment_excess_allocations', [
+            'id' => $allocationId,
+            'settled_amount' => 460,
+            'status' => 'settled',
+        ]);
+        $this->assertDatabaseHas('customer_payment_excess_settlements', [
+            'customer_payment_excess_allocation_id' => $allocationId,
+            'payment_id' => $settlementPaymentId,
+            'amount' => 460,
+        ]);
+        $settlementJournalId = DB::table('journal_entries')->where('payment_id', $settlementPaymentId)->value('id');
+        $this->assertDatabaseHas('journal_lines', [
+            'journal_entry_id' => $settlementJournalId,
+            'chart_account_id' => ChartAccount::where('code', 'DELIVERY-FEES-PAYABLE')->value('id'),
+            'debit' => 460,
+            'credit' => 0,
+        ]);
+        $this->assertDatabaseHas('journal_lines', [
+            'journal_entry_id' => $settlementJournalId,
+            'chart_account_id' => $bdoLedger->id,
+            'debit' => 0,
+            'credit' => 460,
+        ]);
+
+        $this->postJson("/api/payments/{$settlementPaymentId}/void", [
+            'reason' => 'Wrong BDO payout reference',
+        ])->assertOk();
+        $this->assertDatabaseHas('customer_payment_excess_allocations', [
+            'id' => $allocationId,
+            'settled_amount' => 0,
+            'status' => 'held',
+        ]);
     }
 }

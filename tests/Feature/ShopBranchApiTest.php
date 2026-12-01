@@ -39,9 +39,34 @@ class ShopBranchApiTest extends TestCase
                 'accounting_branch' => [
                     'id' => $branch->id,
                     'code' => 'MDR-COMMONWEALTH',
-                    'name' => 'MDR Commonwealth',
+                    'name' => 'MDR COMMONWEALTH',
                 ],
             ]);
+    }
+
+    public function test_active_shop_branch_list_comes_only_from_integration_mappings(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $commonwealth = $this->createBranch();
+        $caloocan = $this->createCaloocanBranch();
+        $unmapped = $this->createBranch('UNMAPPED', 'Unmapped Branch');
+        $this->createIntegration($commonwealth);
+        ShopBranchIntegration::create([
+            'branch_id' => $caloocan->id,
+            'source_key' => 'bakingstore-branch-2',
+            'display_name' => 'MDR Caloocan',
+            'external_branch_id' => 8,
+            'is_active' => true,
+        ]);
+
+        $this->getJson('/api/integrations/shop-branches')
+            ->assertOk()
+            ->assertJsonCount(2)
+            ->assertJsonPath('0.id', $caloocan->id)
+            ->assertJsonPath('0.source_key', 'bakingstore-branch-2')
+            ->assertJsonPath('0.external_branch_id', 8)
+            ->assertJsonPath('1.id', $commonwealth->id)
+            ->assertJsonMissing(['id' => $unmapped->id]);
     }
 
     public function test_unmapped_shop_branch_is_rejected(): void
@@ -74,22 +99,29 @@ class ShopBranchApiTest extends TestCase
         ];
     }
 
-    private function createBranch(): Branch
+    private function createBranch(string $suffix = 'COMMONWEALTH', string $name = 'MDR Commonwealth'): Branch
     {
-        $inventory = ChartAccount::create(['code' => 'COMMONWEALTH-INV', 'name' => 'Commonwealth inventory', 'type' => 'asset']);
-        $dueFrom = ChartAccount::create(['code' => 'COMMONWEALTH-DF', 'name' => 'Commonwealth due from', 'type' => 'asset']);
-        $dueTo = ChartAccount::create(['code' => 'COMMONWEALTH-DT', 'name' => 'Commonwealth due to', 'type' => 'liability']);
+        $inventory = ChartAccount::create(['code' => $suffix.'-INV', 'name' => $name.' inventory', 'type' => 'asset']);
+        $dueFrom = ChartAccount::create(['code' => $suffix.'-DF', 'name' => $name.' due from', 'type' => 'asset']);
+        $dueTo = ChartAccount::create(['code' => $suffix.'-DT', 'name' => $name.' due to', 'type' => 'liability']);
 
         return Branch::create([
-            'code' => 'MDR-COMMONWEALTH',
-            'name' => 'MDR Commonwealth',
+            'code' => 'MDR-'.$suffix,
+            'name' => $name,
             'inventory_account_id' => $inventory->id,
             'due_from_account_id' => $dueFrom->id,
             'due_to_account_id' => $dueTo->id,
-            'legacy_source' => 'bakingstore-branch-1.shop',
-            'legacy_id' => 5,
+            'legacy_source' => $suffix === 'COMMONWEALTH'
+                ? 'bakingstore-branch-1.shop'
+                : ($suffix === 'CALOOCAN' ? 'bakingstore-branch-2.shop' : null),
+            'legacy_id' => $suffix === 'COMMONWEALTH' ? 5 : ($suffix === 'CALOOCAN' ? 8 : null),
             'is_active' => true,
         ]);
+    }
+
+    private function createCaloocanBranch(): Branch
+    {
+        return $this->createBranch('CALOOCAN', 'MDR Caloocan');
     }
 
     private function createIntegration(Branch $branch): ShopBranchIntegration

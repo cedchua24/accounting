@@ -16,6 +16,7 @@ class PaymentMethod extends Model
     public const CREDIT_CARD_PAYMENT_TYPES = ['cash', 'bank_transfer', 'e_wallet'];
     public const CHEQUE_SETTLEMENT_TYPES = ['cash', 'bank_transfer', 'e_wallet'];
     public const LOAN_PAYMENT_TYPES = ['cash', 'bank_transfer', 'cheque', 'e_wallet'];
+    public const DELIVERY_PROVIDER_PAYOUT_TYPES = ['cash', 'bank_transfer', 'e_wallet'];
 
     protected $fillable = ['code', 'name', 'type', 'creates_obligation', 'is_active'];
 

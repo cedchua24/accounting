@@ -69,4 +69,14 @@ class Payment extends Model
     {
         return $this->hasMany(CustomerRefund::class, 'original_payment_id');
     }
+
+    public function excessAllocations()
+    {
+        return $this->hasMany(CustomerPaymentExcessAllocation::class);
+    }
+
+    public function excessAllocationSettlements()
+    {
+        return $this->hasMany(CustomerPaymentExcessSettlement::class);
+    }
 }

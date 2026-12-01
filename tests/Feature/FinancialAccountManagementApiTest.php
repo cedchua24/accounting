@@ -282,7 +282,7 @@ class FinancialAccountManagementApiTest extends TestCase
 
         $this->getJson('/api/financial-account-application-types')
             ->assertOk()
-            ->assertJsonCount(4)
+            ->assertJsonCount(5)
             ->assertJsonPath('0.code', FinancialAccountApplication::CUSTOMER_RECEIPT)
             ->assertJsonPath('0.name', 'Online order payments')
             ->assertJsonPath('0.direction', 'incoming')
@@ -304,8 +304,9 @@ class FinancialAccountManagementApiTest extends TestCase
 
         $this->getJson('/api/financial-account-application-types?direction=outgoing')
             ->assertOk()
-            ->assertJsonCount(3)
+            ->assertJsonCount(4)
             ->assertJsonFragment(['code' => FinancialAccountApplication::CUSTOMER_REFUND])
+            ->assertJsonFragment(['code' => FinancialAccountApplication::DELIVERY_PROVIDER_PAYMENT])
             ->assertJsonMissing(['code' => FinancialAccountApplication::CUSTOMER_RECEIPT]);
 
         $this->getJson('/api/financial-account-application-types?account_type=credit_card')
@@ -316,16 +317,17 @@ class FinancialAccountManagementApiTest extends TestCase
 
         $this->getJson('/api/financial-account-application-types?account_type=checking_account')
             ->assertOk()
-            ->assertJsonCount(2)
+            ->assertJsonCount(3)
             ->assertJsonFragment(['code' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT])
-            ->assertJsonFragment(['code' => FinancialAccountApplication::EXPENSE_PAYMENT]);
+            ->assertJsonFragment(['code' => FinancialAccountApplication::EXPENSE_PAYMENT])
+            ->assertJsonFragment(['code' => FinancialAccountApplication::DELIVERY_PROVIDER_PAYMENT]);
 
         $this->getJson('/api/financial-account-application-types?grouped=1')
             ->assertOk()
             ->assertJsonCount(1, 'incoming')
-            ->assertJsonCount(3, 'outgoing')
+            ->assertJsonCount(4, 'outgoing')
             ->assertJsonCount(0, 'bidirectional')
-            ->assertJsonCount(4, 'all');
+            ->assertJsonCount(5, 'all');
     }
 
     public function test_purchase_order_account_list_includes_an_assigned_credit_card_for_its_branch(): void

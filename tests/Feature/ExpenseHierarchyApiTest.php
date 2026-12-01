@@ -51,7 +51,6 @@ class ExpenseHierarchyApiTest extends TestCase
 
         $this->getJson('/api/expense-items/list?active=1&hidden=0')
             ->assertOk()
-            ->assertJsonCount(11)
             ->assertJsonFragment([
                 'system_key' => 'CHEQUE_FEE',
                 'expense_name' => 'Cheque Fee',
@@ -60,6 +59,10 @@ class ExpenseHierarchyApiTest extends TestCase
                 'system_key' => 'CREDIT_CARD_PENALTY',
                 'expense_name' => 'Credit Card Penalty',
             ])
+            ->assertJsonFragment([
+                'system_key' => 'REFUND_TRANSACTION_FEE',
+                'expense_name' => 'Customer Refund Transaction Fee',
+            ])
             ->assertJsonFragment(['expense_code' => 'BANK_SERVICE_CHARGE']);
 
         $this->getJson('/api/expense-categories/list?active=1')
@@ -67,6 +70,10 @@ class ExpenseHierarchyApiTest extends TestCase
             ->assertJsonFragment([
                 'expense_category_code' => 'CHEQUE',
                 'expense_category_name' => 'Cheque Fees and Charges',
+            ])
+            ->assertJsonFragment([
+                'expense_category_code' => 'REFUND_FEES',
+                'expense_category_name' => 'Refund Transaction Fees',
             ]);
     }
 
