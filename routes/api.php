@@ -25,6 +25,7 @@ use App\Http\Controllers\Api\FinancialAccountController;
 use App\Http\Controllers\Api\FinancialAccountTransferController;
 use App\Http\Controllers\Api\FinancialAccountTypeController;
 use App\Http\Controllers\Api\FinancialInstitutionController;
+use App\Http\Controllers\Api\ForecastController;
 use App\Http\Controllers\Api\IntegratedCustomerOrderController;
 use App\Http\Controllers\Api\IntegratedExpenseController;
 use App\Http\Controllers\Api\IntegratedPurchaseOrderController;
@@ -71,6 +72,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/dashboard/upcoming-dues-list', [DashboardController::class, 'upcomingDuesList']);
     Route::get('/dashboard/cash-flow', [DashboardController::class, 'cashFlow']);
     Route::get('/dashboard/recent-activity', [DashboardController::class, 'recentActivity']);
+    Route::get('/forecast/cash', [ForecastController::class, 'index']);
     Route::get('/financial-account-application-types', [FinancialAccountApplicationTypeController::class, 'index']);
     Route::get('/financial-account-types', [FinancialAccountTypeController::class, 'index']);
     Route::get('/transaction-types', [TransactionTypeController::class, 'index']);
