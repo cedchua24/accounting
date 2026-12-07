@@ -131,7 +131,7 @@ class IntegratedPurchaseOrderTest extends TestCase
         $this->assertSame('355719.6000', $card->fresh()->available_balance);
     }
 
-    public function test_cheque_payment_requires_a_due_date_and_creates_a_linked_cheque_entry(): void
+    public function test_cheque_payment_requires_a_due_date_and_does_not_require_an_available_balance(): void
     {
         Sanctum::actingAs(User::factory()->create());
         $checkingLedger = ChartAccount::create(['code' => '1008', 'name' => 'Supplier Checking', 'type' => 'asset']);
@@ -143,7 +143,7 @@ class IntegratedPurchaseOrderTest extends TestCase
             'is_company_wide' => true,
             'usable_for_payments' => true,
         ]);
-        $checking->forceFill(['current_balance' => 10000])->save();
+        $checking->forceFill(['current_balance' => 0])->save();
         $checking->applications()->create([
             'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
             'source' => 'manual',
@@ -184,6 +184,7 @@ class IntegratedPurchaseOrderTest extends TestCase
 
         $this->assertDatabaseHas('cheques', [
             'payment_id' => $paymentId,
+            'cheque_number' => 'CHQ-3015',
             'financial_account_id' => $checking->id,
             'issue_date' => '2026-11-12 00:00:00',
             'due_date' => '2026-12-12 00:00:00',

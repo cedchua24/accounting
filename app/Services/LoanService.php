@@ -323,6 +323,7 @@ class LoanService
             ]);
 
             $scheduleTotals = $loan->installments()
+                ->reorder()
                 ->selectRaw('COALESCE(SUM(principal_due), 0) AS principal_amount')
                 ->selectRaw('COALESCE(SUM(interest_due), 0) AS interest_amount')
                 ->first();

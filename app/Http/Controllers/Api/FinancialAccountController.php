@@ -85,6 +85,10 @@ class FinancialAccountController extends Controller
             $data['branch_ids'] = $account->accessibleBranches->modelKeys();
             $data['outstanding_balance'] = $isCreditCard ? $account->current_balance : null;
             $data['available_credit'] = $isCreditCard ? $account->available_balance : null;
+            $data['available_money_balance'] = $account->kind === 'checking_account'
+                && bccomp((string) $account->current_balance, '0.0000', 4) === -1
+                    ? '0.0000'
+                    : $account->current_balance;
 
             return $data;
         });

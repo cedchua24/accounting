@@ -20,6 +20,57 @@ class Payment extends Model
 
     protected $casts = ['payment_date' => 'date', 'amount' => 'decimal:4', 'posted_at' => 'datetime', 'voided_at' => 'datetime'];
 
+    protected static function booted(): void
+    {
+        static::created(function (Payment $payment): void {
+            $payment->refreshRecordCode();
+        });
+    }
+
+    public function refreshRecordCode(): void
+    {
+        if (! $this->exists) {
+            return;
+        }
+
+        $this->loadMissing(['purchaseOrder', 'salesInvoice']);
+        $isCustomerCollection = $this->type === 'customer' && $this->direction === 'inflow';
+        $sourceOrderId = $isCustomerCollection
+            ? ($this->salesInvoice?->legacy_id ?? $this->sales_invoice_id)
+            : ($this->purchaseOrder?->legacy_id ?? $this->purchase_order_id);
+        $branchId = $this->branch_id;
+
+        $recordCode = static::formatRecordCode(
+            $this->id,
+            $this->payment_date?->format('Ymd') ?? $this->created_at?->format('Ymd'),
+            $sourceOrderId,
+            $branchId,
+            $isCustomerCollection ? 'CO' : 'PAY',
+            $isCustomerCollection ? '' : 'PO',
+        );
+
+        if ($this->record_code !== $recordCode) {
+            $this->forceFill(['record_code' => $recordCode])->saveQuietly();
+        }
+    }
+
+    public static function formatRecordCode(
+        int $id,
+        ?string $compactDate,
+        int|string|null $sourceOrderId = null,
+        int|string|null $branchId = null,
+        string $prefix = 'PAY',
+        string $sourcePrefix = 'PO',
+    ): string {
+        return implode('-', array_filter([
+            strtoupper($prefix),
+            $id,
+            $sourceOrderId !== null ? strtoupper($sourcePrefix).$sourceOrderId : null,
+            $compactDate ?: 'NODATE',
+            $branchId !== null ? 'B'.$branchId : null,
+        ], fn ($value) => $value !== null && $value !== ''));
+    }
+
     public function branch()
     {
         return $this->belongsTo(Branch::class);

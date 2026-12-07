@@ -254,12 +254,14 @@ class ChequeApiTest extends TestCase
                 'outstanding_cheques_count' => 1,
                 'paid_cheques_count' => 1,
                 'outstanding_cheques_amount' => '400.0000',
+                'money_in_account' => '1250.0000',
             ]);
 
         $this->getJson("/api/cheques/checking-accounts/{$selected->id}")
             ->assertOk()
             ->assertJsonPath('account.id', $selected->id)
             ->assertJsonPath('account.available_balance', '1250.0000')
+            ->assertJsonPath('account.money_in_account', '1250.0000')
             ->assertJsonCount(2, 'cheques')
             ->assertJsonPath('summary.outstanding_count', 1)
             ->assertJsonPath('summary.paid_count', 1)

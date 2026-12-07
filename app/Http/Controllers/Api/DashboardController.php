@@ -16,6 +16,7 @@ use App\Models\PaymentObligation;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Collection;
 use Illuminate\Validation\Rule;
 
 class DashboardController extends Controller
@@ -36,15 +37,13 @@ class DashboardController extends Controller
 
         $accounts = FinancialAccount::query()
             ->whereIn('kind', self::LIQUID_ACCOUNT_KINDS)
-            ->get(['id', 'chart_account_id', 'current_balance']);
+            ->get(['id', 'chart_account_id', 'kind', 'current_balance']);
 
         $dayFrom = $filters['day_from'] ?? null;
         $dayTo = $filters['day_to'] ?? null;
-        $total = $dayTo
-            ? $this->journalBalance($accounts->pluck('chart_account_id')->all(), $dayTo)
-            : $this->cachedBalance($accounts->pluck('current_balance')->all());
+        $total = $this->availableMoneyBalance($accounts, $dayTo);
         $opening = $dayFrom
-            ? $this->journalBalance($accounts->pluck('chart_account_id')->all(), $dayFrom, false)
+            ? $this->availableMoneyBalance($accounts, $dayFrom, false)
             : null;
         $change = $opening === null ? null : bcsub($total, $opening, 4);
 
@@ -576,23 +575,39 @@ class DashboardController extends Controller
         );
     }
 
-    private function journalBalance(array $chartAccountIds, string $date, bool $inclusive = true): string
+    private function availableMoneyBalance(Collection $accounts, ?string $date = null, bool $inclusive = true): string
     {
-        if ($chartAccountIds === []) {
+        if ($accounts->isEmpty()) {
             return '0.0000';
         }
 
-        $totals = JournalLine::query()
-            ->whereIn('chart_account_id', $chartAccountIds)
-            ->whereHas('entry', fn ($query) => $query->whereDate(
-                'entry_date',
-                $inclusive ? '<=' : '<',
-                $date
-            ))
-            ->selectRaw('COALESCE(SUM(debit), 0) AS debits, COALESCE(SUM(credit), 0) AS credits')
-            ->first();
+        $historicalBalances = $date
+            ? JournalLine::query()
+                ->whereIn('chart_account_id', $accounts->pluck('chart_account_id'))
+                ->whereHas('entry', fn ($query) => $query->whereDate(
+                    'entry_date',
+                    $inclusive ? '<=' : '<',
+                    $date
+                ))
+                ->selectRaw('chart_account_id, COALESCE(SUM(debit), 0) AS debits, COALESCE(SUM(credit), 0) AS credits')
+                ->groupBy('chart_account_id')
+                ->get()
+                ->keyBy('chart_account_id')
+            : collect();
 
-        return bcsub((string) $totals->debits, (string) $totals->credits, 4);
+        return $accounts->reduce(function (string $total, FinancialAccount $account) use ($date, $historicalBalances): string {
+            $balance = $date
+                ? (($row = $historicalBalances->get($account->chart_account_id))
+                    ? bcsub((string) $row->debits, (string) $row->credits, 4)
+                    : '0.0000')
+                : (string) $account->current_balance;
+
+            if ($account->kind === 'checking_account' && bccomp($balance, '0.0000', 4) === -1) {
+                $balance = '0.0000';
+            }
+
+            return bcadd($total, $balance, 4);
+        }, '0.0000');
     }
 
     private function collectionPeriod(?string $dayFrom, ?string $dayTo): array

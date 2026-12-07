@@ -200,6 +200,33 @@ class FinancialAccountOverviewTest extends TestCase
             ->assertJsonPath('data.0.id', $accounts['credit_card']->id);
     }
 
+    public function test_negative_checking_balance_contributes_zero_available_money(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+
+        $ledger = ChartAccount::create([
+            'code' => 'NEGATIVE-CHECKING',
+            'name' => 'Negative checking',
+            'type' => 'asset',
+        ]);
+        $checking = FinancialAccount::create([
+            'name' => 'Cheque checking',
+            'kind' => 'checking_account',
+            'currency' => 'PHP',
+            'chart_account_id' => $ledger->id,
+            'is_company_wide' => true,
+        ]);
+        $checking->forceFill([
+            'current_balance' => '-145100.0000',
+            'available_balance' => '-145100.0000',
+        ])->saveQuietly();
+
+        $this->getJson('/api/financial-accounts?active=1')
+            ->assertOk()
+            ->assertJsonPath('data.0.current_balance', '-145100.0000')
+            ->assertJsonPath('data.0.available_money_balance', '0.0000');
+    }
+
     public function test_cached_balances_can_be_rebuilt_from_the_journal(): void
     {
         $bankLedger = ChartAccount::create(['code' => '1030', 'name' => 'Rebuild Bank', 'type' => 'asset']);

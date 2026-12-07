@@ -71,7 +71,11 @@ class IntegratedPurchaseOrderService
             if (bccomp((string) $data['amount'], $balance, 4) === 1) {
                 throw ValidationException::withMessages(['amount' => 'The payment exceeds the central purchase-order balance.']);
             }
-            $this->assertAvailableBalance($account, (string) $data['amount']);
+            // Issuing a cheque creates a future-dated commitment. The checking
+            // account is funded before clearing, not before the cheque is issued.
+            if ($method->type !== 'cheque') {
+                $this->assertAvailableBalance($account, (string) $data['amount']);
+            }
 
             $payment = Payment::create([
                 'number' => 'PAY-'.Str::upper((string) Str::ulid()),
@@ -101,7 +105,7 @@ class IntegratedPurchaseOrderService
                     ['payment_id' => $payment->id],
                     [
                         'branch_id' => $branch->id,
-                        'cheque_number' => ($data['reference'] ?? null) ?: 'CHK-'.$payment->number,
+                        'cheque_number' => ($data['reference'] ?? null) ?: 'CHQ-'.$data['external_order_id'],
                         'financial_account_id' => $account->id,
                         'counterparty_id' => $supplier->id,
                         'issue_date' => $data['payment_date'],

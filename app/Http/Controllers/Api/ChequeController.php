@@ -21,7 +21,7 @@ use Illuminate\Validation\ValidationException;
 
 class ChequeController extends Controller
 {
-    private const RELATIONS = ['branch', 'financialAccount.institution', 'counterparty', 'payment', 'settlement.financialAccount.institution', 'settlement.paymentMethod', 'settlement.linkedExpense.expenseItem.category', 'settlement.voidedBy'];
+    private const RELATIONS = ['branch', 'financialAccount.institution', 'financialAccount.userAccount', 'counterparty', 'payment.purchaseOrder', 'settlement.financialAccount.institution', 'settlement.financialAccount.userAccount', 'settlement.paymentMethod', 'settlement.linkedExpense.expenseItem.category', 'settlement.voidedBy'];
 
     public function __construct(private FinancialAccountTransferService $transfers) {}
 
@@ -142,13 +142,15 @@ class ChequeController extends Controller
                 'cheques as paid_cheques_count' => fn ($query) => $query->where('status', 'paid'),
             ])
             ->withSum(['cheques as outstanding_cheques_amount' => fn ($query) => $query->outstanding()], 'amount')
+            ->withSum(['cheques as linked_outstanding_cheques_amount' => fn ($query) => $query->outstanding()->whereNotNull('payment_id')], 'amount')
             ->orderByDesc('is_active')->orderBy('name')->get()
-            ->each(fn (FinancialAccount $account) => $account->setAttribute(
-                'outstanding_cheques_amount',
-                $account->outstanding_cheques_amount === null
-                    ? null
-                    : number_format((float) $account->outstanding_cheques_amount, 4, '.', '')
-            ));
+            ->each(function (FinancialAccount $account) {
+                $outstanding = (float) ($account->outstanding_cheques_amount ?? 0);
+                $linkedOutstanding = (float) ($account->linked_outstanding_cheques_amount ?? 0);
+                $account->setAttribute('outstanding_cheques_amount', number_format($outstanding, 4, '.', ''));
+                $account->setAttribute('money_in_account', number_format((float) $account->available_balance + $linkedOutstanding, 4, '.', ''));
+                $account->makeHidden('linked_outstanding_cheques_amount');
+            });
 
         return [
             'data' => $accounts,
@@ -159,14 +161,23 @@ class ChequeController extends Controller
     {
         abort_unless($financialAccount->kind === 'checking_account', 404, 'Checking account not found.');
 
+        $outstanding = $financialAccount->cheques()->outstanding();
+        $outstandingAmount = (float) (clone $outstanding)->sum('amount');
+        $linkedOutstandingAmount = (float) (clone $outstanding)->whereNotNull('payment_id')->sum('amount');
+        $financialAccount->setAttribute(
+            'money_in_account',
+            number_format((float) $financialAccount->available_balance + $linkedOutstandingAmount, 4, '.', '')
+        );
+
         return [
             'account' => $financialAccount->load('institution', 'ownerBranch', 'accessibleBranches'),
             'cheques' => Cheque::query()->where('financial_account_id', $financialAccount->id)
                 ->with(self::RELATIONS)->latest('issue_date')->latest('id')->get(),
             'summary' => [
-                'outstanding_count' => $financialAccount->cheques()->outstanding()->count(),
+                'outstanding_count' => (clone $outstanding)->count(),
                 'paid_count' => $financialAccount->cheques()->where('status', 'paid')->count(),
-                'outstanding_amount' => number_format((float) $financialAccount->cheques()->outstanding()->sum('amount'), 4, '.', ''),
+                'outstanding_amount' => number_format($outstandingAmount, 4, '.', ''),
+                'money_in_account' => $financialAccount->money_in_account,
             ],
         ];
     }

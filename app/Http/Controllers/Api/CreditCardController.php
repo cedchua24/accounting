@@ -639,6 +639,7 @@ class CreditCardController extends Controller
 
         return [
             'id' => $card->id,
+            'created_at' => $card->created_at?->toDateString(),
             'name' => $card->name,
             'account_holder' => $card->account_holder,
             'user_account' => $card->userAccount,

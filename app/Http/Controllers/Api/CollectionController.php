@@ -96,6 +96,7 @@ class CollectionController extends Controller
         return [
             'id' => $payment->id,
             'number' => $payment->number,
+            'record_code' => $payment->record_code,
             'payment_date' => $payment->payment_date->toDateString(),
             'received_at' => ($payment->posted_at ?? $payment->created_at)?->toIso8601String(),
             'currency' => $payment->currency,

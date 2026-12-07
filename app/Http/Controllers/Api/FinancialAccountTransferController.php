@@ -35,7 +35,9 @@ class FinancialAccountTransferController extends Controller
         ]);
 
         return FinancialAccountTransfer::with(
-            'sourceAccount.institution', 'destinationAccount.institution', 'counterparty', 'offsetAccount'
+            'sourceAccount.institution', 'sourceAccount.ownerBranch',
+            'destinationAccount.institution', 'destinationAccount.ownerBranch',
+            'counterparty', 'offsetAccount'
         )
             ->when($filters['financial_account_id'] ?? null, fn ($query, $id) => $query->where(
                 fn ($accounts) => $accounts
@@ -88,8 +90,8 @@ class FinancialAccountTransferController extends Controller
     private function relations(): array
     {
         return [
-            'sourceAccount.institution', 'sourceAccount.chartAccount',
-            'destinationAccount.institution', 'destinationAccount.chartAccount',
+            'sourceAccount.institution', 'sourceAccount.chartAccount', 'sourceAccount.ownerBranch',
+            'destinationAccount.institution', 'destinationAccount.chartAccount', 'destinationAccount.ownerBranch',
             'counterparty', 'offsetAccount',
             'journalEntries.lines.chartAccount',
         ];

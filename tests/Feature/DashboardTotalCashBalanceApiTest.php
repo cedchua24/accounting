@@ -66,6 +66,19 @@ class DashboardTotalCashBalanceApiTest extends TestCase
             ->assertJsonPath('account_count', 2);
     }
 
+    public function test_negative_checking_balance_is_not_subtracted_from_available_money(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+
+        $this->account('Cash drawer', 'cash', '500.0000');
+        $this->account('Overdrawn checking', 'checking_account', '-300.0000');
+
+        $this->getJson('/api/dashboard/total-cash-balance')
+            ->assertOk()
+            ->assertJsonPath('total_cash_balance', '500.0000')
+            ->assertJsonPath('account_count', 2);
+    }
+
     public function test_it_validates_the_date_range(): void
     {
         Sanctum::actingAs(User::factory()->create());

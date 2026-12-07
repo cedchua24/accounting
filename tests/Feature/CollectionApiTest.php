@@ -9,6 +9,7 @@ use App\Models\FinancialAccount;
 use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\SalesInvoice;
+use App\Models\ShopBranchIntegration;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
@@ -55,8 +56,9 @@ class CollectionApiTest extends TestCase
             ->assertJsonPath('summary.posted_count', 1)
             ->assertJsonCount(2, 'data')
             ->assertJsonPath('data.0.id', $confirmed->id)
+            ->assertJsonPath('data.0.record_code', "CO-{$confirmed->id}-80646-20261111-B{$branch->id}")
             ->assertJsonPath('data.0.status', 'posted')
-            ->assertJsonPath('data.0.branch.name', 'Commonwealth')
+            ->assertJsonPath('data.0.branch.name', 'COMMONWEALTH')
             ->assertJsonPath('data.0.customer.name', 'A&A Pickle Sports Club Inc.')
             ->assertJsonPath('data.0.sales_invoice.external_order_id', 80646)
             ->assertJsonPath('data.0.receiving_lines.0.financial_account.name', 'GCash - Ced')
@@ -135,6 +137,13 @@ class CollectionApiTest extends TestCase
             'inventory_account_id' => $asset->id,
             'due_from_account_id' => $asset->id,
             'due_to_account_id' => $asset->id,
+        ]);
+        ShopBranchIntegration::create([
+            'branch_id' => $branch->id,
+            'source_key' => 'bakingstore-branch-1',
+            'display_name' => 'MDR Commonwealth',
+            'external_branch_id' => 5,
+            'is_active' => true,
         ]);
         $wallet = FinancialAccount::create([
             'chart_account_id' => $asset->id,
