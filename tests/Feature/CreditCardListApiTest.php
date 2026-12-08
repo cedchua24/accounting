@@ -105,6 +105,11 @@ class CreditCardListApiTest extends TestCase
             ->assertJsonPath('data.0.user_account.name', 'CHESTER P. CHUA')
             ->assertJsonPath('data.0.institution.id', $secondInstitution->id);
 
+        $this->getJson('/api/payment-obligations?type=credit_card_statement')
+            ->assertOk()
+            ->assertJsonPath('data.1.financial_account.user_account.id', $holder->id)
+            ->assertJsonPath('data.1.financial_account.user_account.name', 'CHESTER P. CHUA');
+
         $this->getJson('/api/credit-cards?financial_institution_id=999999')
             ->assertUnprocessable()
             ->assertJsonValidationErrors('financial_institution_id');

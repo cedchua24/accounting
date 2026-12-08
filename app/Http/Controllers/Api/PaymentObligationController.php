@@ -11,7 +11,7 @@ class PaymentObligationController extends Controller
 {
     public function index(Request $request)
     {
-        return PaymentObligation::with('branch', 'financialAccount.institution', 'counterparty', 'offsetAccount')
+        return PaymentObligation::with('branch', 'financialAccount.institution', 'financialAccount.userAccount', 'counterparty', 'offsetAccount')
             ->when($request->branch_id, fn ($query, $branch) => $query->where(fn ($scope) => $scope->whereNull('branch_id')->orWhere('branch_id', $branch)))
             ->when($request->type, fn ($query, $type) => $query->where('type', $type))
             ->when($request->status, fn ($query, $status) => $query->where('status', $status))
@@ -24,7 +24,7 @@ class PaymentObligationController extends Controller
      */
     public function store(StorePaymentObligationRequest $request)
     {
-        return response()->json(PaymentObligation::create($request->validated())->load('branch', 'financialAccount.institution', 'counterparty', 'offsetAccount'), 201);
+        return response()->json(PaymentObligation::create($request->validated())->load('branch', 'financialAccount.institution', 'financialAccount.userAccount', 'counterparty', 'offsetAccount'), 201);
     }
 
     /**
@@ -32,7 +32,7 @@ class PaymentObligationController extends Controller
      */
     public function show(PaymentObligation $paymentObligation)
     {
-        return $paymentObligation->load('branch', 'financialAccount.institution', 'counterparty', 'offsetAccount', 'allocations.payment');
+        return $paymentObligation->load('branch', 'financialAccount.institution', 'financialAccount.userAccount', 'counterparty', 'offsetAccount', 'allocations.payment');
     }
 
     /**
@@ -43,7 +43,7 @@ class PaymentObligationController extends Controller
         abort_if($paymentObligation->allocations()->whereHas('payment', fn ($query) => $query->where('status', 'posted'))->exists(), 409, 'An obligation with posted payments cannot be edited.');
         $paymentObligation->update($request->validated());
 
-        return $paymentObligation->fresh(['branch', 'financialAccount.institution', 'counterparty', 'offsetAccount']);
+        return $paymentObligation->fresh(['branch', 'financialAccount.institution', 'financialAccount.userAccount', 'counterparty', 'offsetAccount']);
     }
 
     /**
