@@ -46,8 +46,21 @@ class CashForecastTest extends TestCase
         $this->getJson('/api/forecast/cash?granularity=monthly')
             ->assertOk()
             ->assertJsonPath('granularity', 'monthly')
+            ->assertJsonPath('scope', 'month')
             ->assertJsonPath('periods.0.label', 'This month · December 2026')
             ->assertJsonPath('periods.0.end', '2026-12-31')
             ->assertJsonCount(1, 'periods');
+
+        $this->getJson('/api/forecast/cash?scope=month&month=2027-02')
+            ->assertOk()
+            ->assertJsonPath('scope', 'month')
+            ->assertJsonPath('selected_month', '2027-02')
+            ->assertJsonPath('periods.0.label', 'February 2027')
+            ->assertJsonPath('periods.0.end', '2027-02-28');
+
+        $this->getJson('/api/forecast/cash?scope=overall')
+            ->assertOk()
+            ->assertJsonPath('scope', 'overall')
+            ->assertJsonPath('periods.0.key', 'overall');
     }
 }

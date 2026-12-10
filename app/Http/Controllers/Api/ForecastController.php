@@ -23,12 +23,18 @@ class ForecastController extends Controller
     {
         $filters = $request->validate([
             'granularity' => ['nullable', Rule::in(['monthly', 'weekly'])],
+            'scope' => ['nullable', Rule::in(['week', 'month', 'overall'])],
+            'month' => ['nullable', 'date_format:Y-m'],
         ]);
 
-        $granularity = $filters['granularity'] ?? 'weekly';
+        $scope = $filters['scope'] ?? (($filters['granularity'] ?? 'weekly') === 'monthly' ? 'month' : 'week');
+        $granularity = $scope === 'week' ? 'weekly' : 'monthly';
 
         $today = CarbonImmutable::today();
-        $periods = $this->forecastPeriods($today, $granularity);
+        $selectedMonth = isset($filters['month'])
+            ? CarbonImmutable::createFromFormat('Y-m', $filters['month'])->startOfMonth()
+            : $today->startOfMonth();
+        $periods = $this->forecastPeriods($today, $scope, $selectedMonth);
         $forecastEnd = CarbonImmutable::parse($periods->last()['end']);
 
         $historyStart = $today->startOfMonth()->subMonths(6);
@@ -99,6 +105,8 @@ class ForecastController extends Controller
         return response()->json([
             'as_of' => $today->toDateString(),
             'granularity' => $granularity,
+            'scope' => $scope,
+            'selected_month' => $scope === 'month' ? $selectedMonth->format('Y-m') : null,
             'current_available_money' => round($currentCash, 2),
             'liquid_account_count' => FinancialAccount::query()->whereIn('kind', self::LIQUID_ACCOUNT_KINDS)->where('is_active', true)->count(),
             'available_accounts' => $availableAccounts,
@@ -121,17 +129,30 @@ class ForecastController extends Controller
         ]);
     }
 
-    private function forecastPeriods(CarbonImmutable $today, string $granularity): Collection
+    private function forecastPeriods(CarbonImmutable $today, string $scope, CarbonImmutable $selectedMonth): Collection
     {
         $periods = collect();
         $start = $today;
-        $end = $granularity === 'weekly' ? $start->endOfWeek() : $start->endOfMonth();
-        $calendarStart = $granularity === 'weekly' ? $today->startOfWeek() : $today->startOfMonth();
+        if ($scope === 'week') {
+            $end = $today->endOfWeek();
+            $calendarStart = $today->startOfWeek();
+            $key = $today->format('o-\WW');
+            $label = 'This week · '.$calendarStart->format('M j').' – '.$end->format('M j, Y');
+        } elseif ($scope === 'overall') {
+            $end = $this->overallForecastEnd($today);
+            $calendarStart = $today;
+            $key = 'overall';
+            $label = 'Overall · '.$today->format('M j, Y').' – '.$end->format('M j, Y');
+        } else {
+            $end = $selectedMonth->endOfMonth();
+            $calendarStart = $selectedMonth;
+            $key = $selectedMonth->format('Y-m');
+            $label = ($selectedMonth->isSameMonth($today) ? 'This month · ' : '').$selectedMonth->format('F Y');
+        }
+
         $periods->push([
-            'key' => $today->format($granularity === 'weekly' ? 'o-\WW' : 'Y-m'),
-            'label' => $granularity === 'weekly'
-                ? 'This week · '.$calendarStart->format('M j').' – '.$end->format('M j, Y')
-                : 'This month · '.$today->format('F Y'),
+            'key' => $key,
+            'label' => $label,
             'start' => $start->toDateString(),
             'calendar_start' => $calendarStart->toDateString(),
             'end' => $end->toDateString(),
@@ -139,6 +160,21 @@ class ForecastController extends Controller
         ]);
 
         return $periods;
+    }
+
+    private function overallForecastEnd(CarbonImmutable $today): CarbonImmutable
+    {
+        $dates = collect([
+            PaymentObligation::query()->whereIn('status', ['open', 'partially_paid', 'overdue'])->max('due_date'),
+            LoanInstallment::query()
+                ->whereHas('loan', fn ($query) => $query->where('direction', 'borrowed')->where('status', 'active'))
+                ->max('due_date'),
+            Cheque::query()->outstanding()->max('due_date'),
+        ])->filter()->map(fn ($date) => CarbonImmutable::parse($date));
+
+        $latest = $dates->sortByDesc(fn (CarbonImmutable $date) => $date->getTimestamp())->first();
+
+        return $latest && $latest->greaterThan($today) ? $latest : $today;
     }
 
     private function knownPayables(CarbonImmutable $today, CarbonImmutable $forecastEnd): Collection
