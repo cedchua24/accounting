@@ -25,9 +25,14 @@ class StoreCustomerPaymentExcessSettlementRequest extends FormRequest
                     ->whereIn('type', PaymentMethod::DELIVERY_PROVIDER_PAYOUT_TYPES)),
             ],
             'amount' => ['required', 'numeric', 'gt:0'],
+            'transaction_fee' => ['nullable', 'numeric', 'min:0'],
             'payment_date' => ['required', 'date'],
             'reference' => ['nullable', 'string', 'max:100'],
             'notes' => ['nullable', 'string', 'max:1000'],
+            'recipient_name' => ['nullable', 'string', 'max:255'],
+            'destination_institution' => ['nullable', 'string', 'max:255'],
+            'destination_account_name' => ['nullable', 'string', 'max:255'],
+            'destination_account_identifier' => ['nullable', 'string', 'max:255'],
             'idempotency_key' => ['nullable', 'uuid', 'unique:payments,idempotency_key'],
         ];
     }

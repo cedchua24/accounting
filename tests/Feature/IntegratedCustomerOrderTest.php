@@ -358,18 +358,43 @@ class IntegratedCustomerOrderTest extends TestCase
             ->assertJsonCount(2, 'payment_methods')
             ->assertJsonMissing(['id' => $chequeMethod->id, 'type' => 'cheque'])
             ->assertJsonCount(1, 'financial_accounts');
-        $settlement = $this->postJson("/api/customer-payment-excess-allocations/{$allocationId}/settlements", [
+        $this->postJson("/api/customer-payment-excess-allocations/{$allocationId}/settlements", [
             'financial_account_id' => $bdoAccount->id,
             'payment_method_id' => $bankMethod->id,
             'amount' => 460,
             'payment_date' => '2026-11-30',
             'reference' => 'BDO-LALAMOVE-901',
+            'recipient_name' => 'LALAMOVE',
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('destination_account_identifier');
+        $settlement = $this->postJson("/api/customer-payment-excess-allocations/{$allocationId}/settlements", [
+            'financial_account_id' => $bdoAccount->id,
+            'payment_method_id' => $bankMethod->id,
+            'amount' => 460,
+            'transaction_fee' => 10,
+            'payment_date' => '2026-11-30',
+            'reference' => 'BDO-LALAMOVE-901',
             'notes' => 'Paid delivery rider',
+            'recipient_name' => 'LALAMOVE',
+            'destination_institution' => 'GCash',
+            'destination_account_name' => 'Lalamove Philippines',
+            'destination_account_identifier' => '09171234567',
             'idempotency_key' => (string) Str::uuid(),
         ])->assertCreated()
             ->assertJsonPath('amount', '460.0000')
+            ->assertJsonPath('transaction_fee', '10.0000')
+            ->assertJsonPath('payout_method', 'bank_transfer')
+            ->assertJsonPath('recipient_name', 'LALAMOVE')
+            ->assertJsonPath('destination_institution', 'GCash')
+            ->assertJsonPath('destination_account_name', 'Lalamove Philippines')
+            ->assertJsonPath('masked_destination_account', '•••• 4567')
+            ->assertJsonMissingPath('destination_account_identifier')
             ->assertJsonPath('payment.direction', 'outflow')
             ->assertJsonPath('payment.lines.0.financial_account.name', 'BDO Business Account')
+            ->assertJsonPath('fee_expense.amount', '10.0000')
+            ->assertJsonPath('fee_expense.status', 'paid')
+            ->assertJsonPath('fee_payment.amount', '10.0000')
+            ->assertJsonPath('fee_payment.status', 'posted')
             ->assertJsonPath('payment.lines.0.payment_method.name', 'Bank transfer');
 
         $settlementPaymentId = $settlement->json('payment_id');
@@ -382,7 +407,16 @@ class IntegratedCustomerOrderTest extends TestCase
             'customer_payment_excess_allocation_id' => $allocationId,
             'payment_id' => $settlementPaymentId,
             'amount' => 460,
+            'payout_method' => 'bank_transfer',
+            'recipient_name' => 'LALAMOVE',
+            'destination_account_identifier_last4' => '4567',
         ]);
+        $this->assertNotSame(
+            '09171234567',
+            DB::table('customer_payment_excess_settlements')
+                ->where('payment_id', $settlementPaymentId)
+                ->value('destination_account_identifier'),
+        );
         $settlementJournalId = DB::table('journal_entries')->where('payment_id', $settlementPaymentId)->value('id');
         $this->assertDatabaseHas('journal_lines', [
             'journal_entry_id' => $settlementJournalId,
