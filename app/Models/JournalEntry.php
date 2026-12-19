@@ -9,7 +9,7 @@ class JournalEntry extends Model
 {
     use HasFactory;
 
-    protected $fillable = ['payment_id', 'loan_payment_id', 'interbranch_order_id', 'end_of_day_settlement_id', 'financial_account_transfer_id', 'financial_account_adjustment_id', 'customer_refund_id', 'kind', 'number', 'entry_date', 'memo', 'created_by'];
+    protected $fillable = ['payment_id', 'loan_payment_id', 'interbranch_order_id', 'end_of_day_settlement_id', 'financial_account_transfer_id', 'financial_account_adjustment_id', 'unidentified_receipt_id', 'customer_refund_id', 'kind', 'number', 'entry_date', 'memo', 'created_by'];
 
     protected $casts = ['entry_date' => 'date'];
 
@@ -41,6 +41,11 @@ class JournalEntry extends Model
     public function financialAccountAdjustment()
     {
         return $this->belongsTo(FinancialAccountAdjustment::class);
+    }
+
+    public function unidentifiedReceipt()
+    {
+        return $this->belongsTo(UnidentifiedReceipt::class);
     }
 
     public function customerRefund()

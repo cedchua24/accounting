@@ -111,6 +111,11 @@ class Payment extends Model
         return $this->hasMany(JournalEntry::class);
     }
 
+    public function voidedBy()
+    {
+        return $this->belongsTo(User::class, 'voided_by');
+    }
+
     public function allocations()
     {
         return $this->hasMany(PaymentAllocation::class);

@@ -67,7 +67,8 @@ class PaymentApiTest extends TestCase
 
     public function test_outflow_can_be_posted_then_voided_with_a_reversal(): void
     {
-        Sanctum::actingAs(User::factory()->create());
+        $user = User::factory()->create();
+        Sanctum::actingAs($user);
         [$account, $offset, $method, $branch] = $this->accounts('expense');
         $obligation = PaymentObligation::create([
             'number' => 'OBL-1', 'type' => 'other', 'due_date' => '2099-10-20',
@@ -91,6 +92,19 @@ class PaymentApiTest extends TestCase
         $this->assertDatabaseHas('journal_lines', ['chart_account_id' => $account->chart_account_id, 'debit' => 500, 'credit' => 0]);
         $this->assertDatabaseHas('journal_lines', ['chart_account_id' => $offset->id, 'debit' => 0, 'credit' => 500]);
         $this->assertDatabaseHas('payment_obligations', ['id' => $obligation->id, 'status' => 'open']);
+
+        $this->getJson('/api/payments/voided?date_from='.today()->toDateString().'&date_to='.today()->toDateString())
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('summary.transaction_count', 1)
+            ->assertJsonPath('summary.total_reversed', '500.0000')
+            ->assertJsonPath('summary.money_removed', '0.0000')
+            ->assertJsonPath('summary.money_restored', '500.0000')
+            ->assertJsonPath('data.0.id', $payment['id'])
+            ->assertJsonPath('data.0.void_reason', 'Duplicate payment')
+            ->assertJsonPath('data.0.voided_by.id', $user->id)
+            ->assertJsonPath('data.0.journal_entries.0.kind', 'reversal')
+            ->assertJsonCount(2, 'data.0.journal_entries.0.lines');
     }
 
     public function test_financial_account_application_restricts_the_transaction_type(): void

@@ -96,6 +96,69 @@ class PaymentController extends Controller
         ]);
     }
 
+    public function voided(Request $request)
+    {
+        $filters = $request->validate([
+            'branch_id' => ['nullable', 'integer', 'exists:branches,id'],
+            'direction' => ['nullable', Rule::in(['inflow', 'outflow'])],
+            'search' => ['nullable', 'string', 'max:100'],
+            'date_from' => ['nullable', 'date_format:Y-m-d'],
+            'date_to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:date_from'],
+            'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
+        ]);
+        $dateFrom = $filters['date_from'] ?? now()->startOfMonth()->toDateString();
+        $dateTo = $filters['date_to'] ?? now()->toDateString();
+
+        $query = Payment::query()
+            ->where('status', 'voided')
+            ->whereNotNull('voided_at')
+            ->whereDate('voided_at', '>=', $dateFrom)
+            ->whereDate('voided_at', '<=', $dateTo)
+            ->when($filters['branch_id'] ?? null, fn (Builder $builder, int $branchId) => $builder->where('branch_id', $branchId))
+            ->when($filters['direction'] ?? null, fn (Builder $builder, string $direction) => $builder->where('direction', $direction))
+            ->when(trim((string) ($filters['search'] ?? '')), function (Builder $builder, string $search) {
+                $term = '%'.$search.'%';
+                $builder->where(function (Builder $matches) use ($term) {
+                    $matches->where('number', 'like', $term)
+                        ->orWhere('record_code', 'like', $term)
+                        ->orWhere('memo', 'like', $term)
+                        ->orWhere('void_reason', 'like', $term)
+                        ->orWhereHas('branch', fn (Builder $branch) => $branch->where('name', 'like', $term)->orWhere('code', 'like', $term))
+                        ->orWhereHas('counterparty', fn (Builder $party) => $party->where('name', 'like', $term)->orWhere('code', 'like', $term))
+                        ->orWhereHas('purchaseOrder', fn (Builder $order) => $order->where('number', 'like', $term))
+                        ->orWhereHas('expense', fn (Builder $expense) => $expense->where('number', 'like', $term))
+                        ->orWhereHas('lines', fn (Builder $lines) => $lines
+                            ->where('reference', 'like', $term)
+                            ->orWhereHas('financialAccount', fn (Builder $account) => $account->where('name', 'like', $term))
+                            ->orWhereHas('paymentMethod', fn (Builder $method) => $method->where('name', 'like', $term)));
+                });
+            });
+
+        $summaryQuery = clone $query;
+        $summary = [
+            'transaction_count' => (clone $summaryQuery)->count(),
+            'total_reversed' => number_format((float) (clone $summaryQuery)->sum('amount'), 4, '.', ''),
+            'money_removed' => number_format((float) (clone $summaryQuery)->where('direction', 'inflow')->sum('amount'), 4, '.', ''),
+            'money_restored' => number_format((float) (clone $summaryQuery)->where('direction', 'outflow')->sum('amount'), 4, '.', ''),
+        ];
+
+        $payments = $query
+            ->with([
+                'branch', 'voidedBy', 'counterparty', 'salesInvoice', 'purchaseOrder', 'expense',
+                'lines.financialAccount.institution', 'lines.financialAccount.ownerBranch', 'lines.paymentMethod',
+                'journalEntries' => fn ($entries) => $entries->where('kind', 'reversal')->with('lines.chartAccount'),
+            ])
+            ->latest('voided_at')
+            ->latest('id')
+            ->paginate($filters['per_page'] ?? 20);
+
+        return response()->json([
+            ...$payments->toArray(),
+            'summary' => $summary,
+            'period' => ['date_from' => $dateFrom, 'date_to' => $dateTo],
+        ]);
+    }
+
     /**
      * Store a newly created resource in storage.
      */

@@ -40,6 +40,7 @@ use App\Http\Controllers\Api\PurchaseOrderController;
 use App\Http\Controllers\Api\SalesInvoiceController;
 use App\Http\Controllers\Api\ShopBranchController;
 use App\Http\Controllers\Api\TransactionTypeController;
+use App\Http\Controllers\Api\UnidentifiedReceiptController;
 use App\Http\Controllers\Api\UserAccountController;
 use App\Http\Controllers\Api\UserController;
 use Illuminate\Support\Facades\Route;
@@ -65,6 +66,10 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/integrations/shop-branches', [ShopBranchController::class, 'index']);
     Route::get('/integrations/shop-branch', [ShopBranchController::class, 'show']);
     Route::get('/collections', [CollectionController::class, 'index']);
+    Route::get('/unidentified-receipts', [UnidentifiedReceiptController::class, 'index']);
+    Route::post('/unidentified-receipts', [UnidentifiedReceiptController::class, 'store']);
+    Route::get('/unidentified-receipts/{unidentifiedReceipt}', [UnidentifiedReceiptController::class, 'show']);
+    Route::post('/unidentified-receipts/{unidentifiedReceipt}/resolve', [UnidentifiedReceiptController::class, 'resolve']);
     Route::get('/dashboard/total-cash-balance', [DashboardController::class, 'totalCashBalance']);
     Route::get('/dashboard/collections', [DashboardController::class, 'collections']);
     Route::get('/dashboard/payments', [DashboardController::class, 'payments']);
@@ -129,6 +134,7 @@ Route::middleware('auth:sanctum')->group(function () {
     ]);
     Route::post('/expenses/{expense}/approve', [ExpenseController::class, 'approve']);
     Route::post('/expenses/{expense}/reject', [ExpenseController::class, 'reject']);
+    Route::get('/payments/voided', [PaymentController::class, 'voided']);
     Route::apiResource('payments', PaymentController::class)->only(['index', 'store', 'show', 'destroy']);
     Route::get('/cheques/deposit-options', [ChequeController::class, 'depositOptions']);
     Route::post('/cheques/deposits', [ChequeController::class, 'deposit']);
