@@ -2,6 +2,9 @@
 
 namespace Tests\Feature;
 
+use App\Models\Branch;
+use App\Models\ChartAccount;
+use App\Models\ShopBranchIntegration;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Auth;
@@ -167,6 +170,52 @@ class UserApiTest extends TestCase
         $this->withToken($response->json('token'))
             ->postJson('/api/logout')
             ->assertNoContent();
+    }
+
+    public function test_baking_store_session_uses_the_mapped_branch_api_url(): void
+    {
+        config(['services.bakingstore.api_url' => 'http://commonwealth.test/api']);
+        Http::fake([
+            'http://caloocan.test/api/user' => Http::response([
+                'id' => 88,
+                'name' => 'Caloocan Operator',
+                'email' => 'caloocan.operator@example.test',
+                'status' => 0,
+            ]),
+            '*' => Http::response([], 401),
+        ]);
+
+        $inventory = ChartAccount::create(['code' => 'CAL-INV', 'name' => 'Caloocan inventory', 'type' => 'asset']);
+        $dueFrom = ChartAccount::create(['code' => 'CAL-DF', 'name' => 'Caloocan due from', 'type' => 'asset']);
+        $dueTo = ChartAccount::create(['code' => 'CAL-DT', 'name' => 'Caloocan due to', 'type' => 'liability']);
+        $branch = Branch::create([
+            'code' => 'MDR-CALOOCAN',
+            'name' => 'MDR Caloocan',
+            'inventory_account_id' => $inventory->id,
+            'due_from_account_id' => $dueFrom->id,
+            'due_to_account_id' => $dueTo->id,
+            'is_active' => true,
+        ]);
+        ShopBranchIntegration::create([
+            'branch_id' => $branch->id,
+            'source_key' => 'bakingstore-branch-2',
+            'display_name' => 'MDR Caloocan',
+            'external_branch_id' => 8,
+            'api_base_url' => 'http://caloocan.test/api',
+            'is_active' => true,
+        ]);
+
+        $this->withHeaders([
+            'Authorization' => 'Bearer caloocan-token',
+            'X-Accounting-Source' => 'bakingstore-branch-2',
+            'X-External-Branch-Id' => '8',
+        ])->postJson('/api/integrations/bakingstore/session')
+            ->assertOk()
+            ->assertJsonPath('user.email', 'caloocan.operator@example.test');
+
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->url() === 'http://caloocan.test/api/user'
+            && $request->hasHeader('Authorization', 'Bearer caloocan-token'));
     }
 
     public function test_baking_store_session_exchange_rejects_invalid_session_and_provisions_unlinked_user(): void

@@ -14,7 +14,7 @@ class UnidentifiedReceiptService
     {
         return DB::transaction(function () use ($data, $userId) {
             $account = FinancialAccount::query()->with('chartAccount')->lockForUpdate()->findOrFail($data['financial_account_id']);
-            $this->assertAccountCanReceive($account, $data['payment_type']);
+            $this->assertAccountCanReconcile($account, $data['payment_type']);
 
             $receipt = UnidentifiedReceipt::create([
                 ...$data,
@@ -22,33 +22,63 @@ class UnidentifiedReceiptService
                 'status' => 'open',
                 'created_by' => $userId,
             ]);
+            $isDeduction = bccomp((string) $receipt->amount, '0.0000', 4) === -1;
+            $amount = $isDeduction
+                ? bcsub('0.0000', (string) $receipt->amount, 4)
+                : bcadd((string) $receipt->amount, '0.0000', 4);
             $receipt->update([
-                'record_code' => sprintf('UR-%d-%s', $receipt->id, $receipt->receipt_date->format('Ymd')),
+                'record_code' => sprintf('%s-%d-%s', $isDeduction ? 'UD' : 'UR', $receipt->id, $receipt->receipt_date->format('Ymd')),
             ]);
 
-            $suspense = ChartAccount::firstOrCreate(
-                ['code' => 'UNIDENTIFIED_RECEIPTS'],
-                [
-                    'name' => 'Unidentified Receipts',
-                    'type' => 'liability',
-                    'description' => 'Temporary holding account for real deposits that have not yet been matched to a source transaction.',
-                    'is_postable' => true,
-                    'is_active' => true,
-                ]
-            );
+            $suspense = $isDeduction
+                ? ChartAccount::firstOrCreate(
+                    ['code' => 'UNIDENTIFIED_DEDUCTIONS'],
+                    [
+                        'name' => 'Unidentified Deductions',
+                        'type' => 'asset',
+                        'description' => 'Temporary suspense account for real deductions not yet matched to a source transaction.',
+                        'is_postable' => true,
+                        'is_active' => true,
+                    ]
+                )
+                : ChartAccount::firstOrCreate(
+                    ['code' => 'UNIDENTIFIED_RECEIPTS'],
+                    [
+                        'name' => 'Unidentified Receipts',
+                        'type' => 'liability',
+                        'description' => 'Temporary holding account for real deposits that have not yet been matched to a source transaction.',
+                        'is_postable' => true,
+                        'is_active' => true,
+                    ]
+                );
 
             $entry = $receipt->journalEntries()->create([
                 'kind' => 'account_balance_adjustment',
                 'number' => 'JE-'.$receipt->record_code,
                 'entry_date' => $receipt->receipt_date,
-                'memo' => 'Unidentified receipt: '.($receipt->external_reference ?: $receipt->sender_name ?: 'source pending'),
+                'memo' => ($isDeduction ? 'Unidentified deduction: ' : 'Unidentified receipt: ').($receipt->external_reference ?: $receipt->sender_name ?: 'source pending'),
                 'created_by' => $userId,
             ]);
-            $entry->lines()->createMany([
+            $entry->lines()->createMany($isDeduction ? [
+                [
+                    'branch_id' => null,
+                    'chart_account_id' => $suspense->id,
+                    'debit' => $amount,
+                    'credit' => 0,
+                    'description' => 'Temporary unidentified-deductions suspense',
+                ],
                 [
                     'branch_id' => null,
                     'chart_account_id' => $account->chart_account_id,
-                    'debit' => $receipt->amount,
+                    'debit' => 0,
+                    'credit' => $amount,
+                    'description' => 'Unidentified deduction from '.$account->name,
+                ],
+            ] : [
+                [
+                    'branch_id' => null,
+                    'chart_account_id' => $account->chart_account_id,
+                    'debit' => $amount,
                     'credit' => 0,
                     'description' => 'Unidentified deposit received in '.$account->name,
                 ],
@@ -56,7 +86,7 @@ class UnidentifiedReceiptService
                     'branch_id' => null,
                     'chart_account_id' => $suspense->id,
                     'debit' => 0,
-                    'credit' => $receipt->amount,
+                    'credit' => $amount,
                     'description' => 'Temporary unidentified-receipts liability',
                 ],
             ]);
@@ -78,7 +108,11 @@ class UnidentifiedReceiptService
                 ->with('lines')
                 ->firstOrFail();
             if ($data['resolution_type'] === 'personal') {
-                $suspense = ChartAccount::where('code', 'UNIDENTIFIED_RECEIPTS')->firstOrFail();
+                $isDeduction = bccomp((string) $receipt->amount, '0.0000', 4) === -1;
+                $amount = $isDeduction
+                    ? bcsub('0.0000', (string) $receipt->amount, 4)
+                    : bcadd((string) $receipt->amount, '0.0000', 4);
+                $suspense = ChartAccount::where('code', $isDeduction ? 'UNIDENTIFIED_DEDUCTIONS' : 'UNIDENTIFIED_RECEIPTS')->firstOrFail();
                 $personal = ChartAccount::firstOrCreate(
                     ['code' => 'OWNER_PERSONAL_FUNDS'],
                     [
@@ -96,11 +130,26 @@ class UnidentifiedReceiptService
                     'memo' => $data['resolution_reason'],
                     'created_by' => $userId,
                 ]);
-                $resolution->lines()->createMany([
+                $resolution->lines()->createMany($isDeduction ? [
+                    [
+                        'branch_id' => null,
+                        'chart_account_id' => $personal->id,
+                        'debit' => $amount,
+                        'credit' => 0,
+                        'description' => 'Owner personal deduction from financial account',
+                    ],
                     [
                         'branch_id' => null,
                         'chart_account_id' => $suspense->id,
-                        'debit' => $receipt->amount,
+                        'debit' => 0,
+                        'credit' => $amount,
+                        'description' => 'Clear unidentified-deductions suspense',
+                    ],
+                ] : [
+                    [
+                        'branch_id' => null,
+                        'chart_account_id' => $suspense->id,
+                        'debit' => $amount,
                         'credit' => 0,
                         'description' => 'Resolve unidentified receipt as owner personal money',
                     ],
@@ -108,7 +157,7 @@ class UnidentifiedReceiptService
                         'branch_id' => null,
                         'chart_account_id' => $personal->id,
                         'debit' => 0,
-                        'credit' => $receipt->amount,
+                        'credit' => $amount,
                         'description' => 'Owner personal funds held in financial account',
                     ],
                 ]);
@@ -146,14 +195,13 @@ class UnidentifiedReceiptService
         });
     }
 
-    private function assertAccountCanReceive(FinancialAccount $account, string $paymentType): void
+    private function assertAccountCanReconcile(FinancialAccount $account, string $paymentType): void
     {
         if (! $account->is_active
-            || ! $account->usable_for_receipts
             || ! in_array($account->kind, ['cash', 'bank_account', 'checking_account', 'e_wallet'], true)
             || $account->chartAccount?->type !== 'asset') {
             throw ValidationException::withMessages([
-                'financial_account_id' => 'Select an active cash, bank, checking, or e-wallet account enabled for receipts.',
+                'financial_account_id' => 'Select an active cash, bank, checking, or e-wallet account.',
             ]);
         }
 

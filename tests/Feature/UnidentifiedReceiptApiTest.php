@@ -99,4 +99,52 @@ class UnidentifiedReceiptApiTest extends TestCase
             ->assertJsonPath('summary.personal_amount', '250.0000')
             ->assertJsonPath('records.data.0.id', $receiptId);
     }
+
+    public function test_unidentified_deduction_decreases_account_and_can_be_retained_as_personal(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $ledger = ChartAccount::create(['code' => 'CASH-DEDUCTION', 'name' => 'Cash Deduction Test', 'type' => 'asset']);
+        $account = FinancialAccount::create([
+            'name' => 'Store Cash', 'kind' => 'cash', 'currency' => 'PHP',
+            'chart_account_id' => $ledger->id, 'is_company_wide' => true,
+            'usable_for_receipts' => true, 'usable_for_payments' => true,
+        ]);
+
+        $created = $this->postJson('/api/unidentified-receipts', [
+            'financial_account_id' => $account->id,
+            'payment_type' => 'cash',
+            'receipt_date' => '2026-12-19',
+            'amount' => -1000,
+            'sender_name' => 'Unknown deduction',
+        ])->assertCreated()
+            ->assertJsonPath('amount', '-1000.0000');
+
+        $receiptId = $created->json('id');
+        $this->assertSame("UD-{$receiptId}-20261219", $created->json('record_code'));
+        $this->assertSame('-1000.0000', $account->fresh()->current_balance);
+        $deductionAccountId = ChartAccount::where('code', 'UNIDENTIFIED_DEDUCTIONS')->value('id');
+        $this->assertDatabaseHas('journal_lines', [
+            'chart_account_id' => $deductionAccountId,
+            'debit' => 1000,
+            'credit' => 0,
+        ]);
+
+        $this->getJson('/api/unidentified-receipts?status=open')
+            ->assertOk()
+            ->assertJsonPath('summary.open_deducted', '1000.0000');
+
+        $this->postJson("/api/unidentified-receipts/{$receiptId}/resolve", [
+            'resolution_type' => 'personal',
+            'resolution_date' => '2026-12-19',
+            'resolution_reason' => 'Confirmed as an owner personal deduction.',
+        ])->assertOk()->assertJsonPath('status', 'personal');
+
+        $this->assertSame('-1000.0000', $account->fresh()->current_balance);
+        $personalAccountId = ChartAccount::where('code', 'OWNER_PERSONAL_FUNDS')->value('id');
+        $this->assertDatabaseHas('journal_lines', [
+            'chart_account_id' => $personalAccountId,
+            'debit' => 1000,
+            'credit' => 0,
+        ]);
+    }
 }

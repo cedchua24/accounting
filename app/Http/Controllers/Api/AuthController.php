@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\RegisterUserRequest;
 use App\Models\User;
+use App\Services\ExternalBranchResolver;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -59,7 +60,7 @@ class AuthController extends Controller
         return response()->json(['token' => $user->createToken($data['device_name'] ?? 'api')->plainTextToken, 'user' => $user->load('profile')]);
     }
 
-    public function exchangeBakingStoreSession(Request $request)
+    public function exchangeBakingStoreSession(Request $request, ExternalBranchResolver $branches)
     {
         $bakingStoreToken = $request->bearerToken();
         if (! $bakingStoreToken || strlen($bakingStoreToken) > 2048) {
@@ -68,11 +69,22 @@ class AuthController extends Controller
             ]);
         }
 
+        $integration = $branches->integrationFromHeaders($request);
+        $apiUrl = $integration
+            ? trim((string) $integration->api_base_url)
+            : trim((string) config('services.bakingstore.api_url'));
+
+        if ($apiUrl === '') {
+            return response()->json([
+                'message' => 'Baking Store authentication is not configured for this branch.',
+            ], 503);
+        }
+
         try {
             $response = Http::acceptJson()
                 ->withToken($bakingStoreToken)
                 ->timeout(5)
-                ->get(rtrim((string) config('services.bakingstore.api_url'), '/').'/user');
+                ->get(rtrim($apiUrl, '/').'/user');
         } catch (ConnectionException) {
             return response()->json([
                 'message' => 'Baking Store authentication is temporarily unavailable.',

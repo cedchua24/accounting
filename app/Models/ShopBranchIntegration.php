@@ -12,6 +12,7 @@ class ShopBranchIntegration extends Model
         'source_key',
         'display_name',
         'external_branch_id',
+        'api_base_url',
         'is_active',
     ];
 

@@ -29,6 +29,8 @@ class UnidentifiedReceiptController extends Controller
         $this->applyFilters($base, $filters, false);
         $summary = [
             'open_amount' => bcadd((string) (clone $base)->where('status', 'open')->sum('amount'), '0', 4),
+            'open_received' => bcadd((string) (clone $base)->where('status', 'open')->where('amount', '>', 0)->sum('amount'), '0', 4),
+            'open_deducted' => bcsub('0.0000', (string) (clone $base)->where('status', 'open')->where('amount', '<', 0)->sum('amount'), 4),
             'open_count' => (clone $base)->where('status', 'open')->count(),
             'matched_amount' => bcadd((string) (clone $base)->where('status', 'matched')->sum('amount'), '0', 4),
             'personal_amount' => bcadd((string) (clone $base)->where('status', 'personal')->sum('amount'), '0', 4),
@@ -48,7 +50,7 @@ class UnidentifiedReceiptController extends Controller
             'financial_account_id' => ['required', 'integer', 'exists:financial_accounts,id'],
             'payment_type' => ['required', Rule::in(['cash', 'e_wallet', 'bank_transfer'])],
             'receipt_date' => ['required', 'date'],
-            'amount' => ['required', 'numeric', 'gt:0'],
+            'amount' => ['required', 'numeric', 'not_in:0'],
             'sender_name' => ['nullable', 'string', 'max:255'],
             'external_reference' => ['nullable', 'string', 'max:120'],
             'notes' => ['nullable', 'string', 'max:1000'],
