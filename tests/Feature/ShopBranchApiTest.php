@@ -6,13 +6,51 @@ use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\User;
 use App\Models\ShopBranchIntegration;
+use App\Services\BranchCustomerOrderGateway;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Http;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
 class ShopBranchApiTest extends TestCase
 {
     use RefreshDatabase;
+
+    public function test_customer_order_gateway_calls_the_selected_caloocan_api(): void
+    {
+        $caloocan = $this->createCaloocanBranch();
+        ShopBranchIntegration::create([
+            'branch_id' => $caloocan->id,
+            'source_key' => 'bakingstore-branch-2',
+            'display_name' => 'MDR Caloocan',
+            'external_branch_id' => 8,
+            'api_base_url' => 'http://caloocan.test/api',
+            'is_active' => true,
+        ]);
+        config(['services.bakingstore.integration_key' => 'shared-refund-key']);
+        Http::fake([
+            'http://caloocan.test/api/integrations/accounting/customer-order-refund-candidates' => Http::response([
+                'data' => [[
+                    'external_order_id' => 37699,
+                    'order_date' => '2026-12-21',
+                    'order_total' => '1960.0000',
+                ]],
+            ]),
+            '*' => Http::response([], 500),
+        ]);
+
+        $orders = app(BranchCustomerOrderGateway::class)->refundOrders(
+            branchId: $caloocan->id,
+            transactionIds: [37699],
+        );
+
+        $this->assertSame(37699, $orders[0]['external_order_id']);
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->url()
+            === 'http://caloocan.test/api/integrations/accounting/customer-order-refund-candidates'
+            && $request->hasHeader('X-Accounting-Integration-Key', 'shared-refund-key')
+            && $request->data()['transaction_ids'] === [37699]);
+    }
 
     public function test_shop_branch_identity_requires_authentication(): void
     {

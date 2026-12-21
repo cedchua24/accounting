@@ -33,6 +33,7 @@ return [
 
     'bakingstore' => [
         'api_url' => env('BAKINGSTORE_API_URL', 'http://localhost:8000/api'),
+        'integration_key' => env('BAKINGSTORE_INTEGRATION_KEY'),
     ],
 
 ];

@@ -12,13 +12,17 @@ use App\Models\FinancialAccountApplication;
 use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\SalesInvoice;
+use App\Models\ShopBranchIntegration;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 class IntegratedCustomerOrderService
 {
-    public function __construct(private PaymentPostingService $posting) {}
+    public function __construct(
+        private PaymentPostingService $posting,
+        private BranchCustomerOrderGateway $branchOrders,
+    ) {}
 
     public function recordPayment(array $data, ?int $userId): array
     {
@@ -225,39 +229,35 @@ class IntegratedCustomerOrderService
             ->all();
     }
 
-    public function refundCandidatesFromLegacy(
-        string $source,
+    public function refundCandidatesFromBranch(
+        ?int $branchId,
+        ?string $source,
         ?string $dateFrom = null,
         ?string $dateTo = null,
     ): array {
-        $candidates = [];
-        $query = DB::connection('legacy_mysql')
-            ->table('shop_order_transaction as sot')
-            ->join('shop', 'shop.id', '=', 'sot.shop_id')
-            ->where('shop.shop_type_id', 3)
-            ->when($dateFrom, fn ($query, $date) => $query->whereDate('sot.date', '>=', $date))
-            ->when($dateTo, fn ($query, $date) => $query->whereDate('sot.date', '<=', $date))
-            ->select([
-                'sot.id as external_order_id',
-                'sot.date as order_date',
-                'sot.shop_order_transaction_total_price as order_total',
-            ])
-            ->orderBy('sot.id');
+        $resolvedSource = $source ?: ShopBranchIntegration::query()
+            ->where('branch_id', $branchId)
+            ->where('is_active', true)
+            ->value('source_key');
 
-        $query->chunkById(500, function ($orders) use ($source, &$candidates) {
-            $batch = $orders->map(fn ($order) => [
-                'external_order_id' => (int) $order->external_order_id,
-                'order_date' => (string) $order->order_date,
-                'order_total' => (string) $order->order_total,
-            ])->all();
-
-            array_push($candidates, ...$this->refundCandidates($source, $batch));
-        }, 'sot.id', 'external_order_id');
-
-        return collect($candidates)
-            ->sortByDesc(fn (array $candidate) => $candidate['date'].'|'.str_pad((string) $candidate['transaction_id'], 12, '0', STR_PAD_LEFT))
+        $externalOrderIds = SalesInvoice::query()
+            ->where('legacy_source', $resolvedSource.'.shop_order_transaction')
+            ->pluck('legacy_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+        $orders = collect($externalOrderIds)
+            ->chunk(500)
+            ->flatMap(fn ($ids) => $this->branchOrders->refundOrders(
+                branchId: $branchId,
+                source: $source,
+                transactionIds: $ids->all(),
+                dateFrom: $dateFrom,
+                dateTo: $dateTo,
+            ))
             ->values()
             ->all();
+
+        return $this->refundCandidates((string) $resolvedSource, $orders);
     }
 
     public function paymentReport(string $source, string $dateFrom, string $dateTo): array

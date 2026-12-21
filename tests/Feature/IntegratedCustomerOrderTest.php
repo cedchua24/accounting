@@ -6,12 +6,11 @@ use App\Models\ChartAccount;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
 use App\Models\PaymentMethod;
+use App\Models\ShopBranchIntegration;
 use App\Models\User;
-use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Foundation\Testing\RefreshDatabase;
-use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
@@ -45,43 +44,29 @@ class IntegratedCustomerOrderTest extends TestCase
             'idempotency_key' => (string) Str::uuid(),
         ])->assertCreated();
 
-        Config::set('database.connections.legacy_mysql', [
-            'driver' => 'sqlite',
-            'database' => ':memory:',
-            'prefix' => '',
-            'foreign_key_constraints' => true,
+        $branchId = $paymentResponse->json('invoice.branch_id');
+        ShopBranchIntegration::create([
+            'branch_id' => $branchId,
+            'source_key' => 'bakingstore-branch-1',
+            'display_name' => 'Quezon City',
+            'external_branch_id' => 2,
+            'api_base_url' => 'http://commonwealth.test/api',
+            'is_active' => true,
         ]);
-        DB::purge('legacy_mysql');
-        $legacySchema = Schema::connection('legacy_mysql');
-        $legacySchema->create('shop', function (Blueprint $table) {
-            $table->unsignedBigInteger('id')->primary();
-            $table->unsignedBigInteger('shop_type_id');
-        });
-        $legacySchema->create('shop_order_transaction', function (Blueprint $table) {
-            $table->unsignedBigInteger('id')->primary();
-            $table->unsignedBigInteger('shop_id');
-            $table->decimal('shop_order_transaction_total_price', 19, 4);
-            $table->date('date');
-        });
-        DB::connection('legacy_mysql')->table('shop')->insert([
-            ['id' => 1, 'shop_type_id' => 3],
-            ['id' => 2, 'shop_type_id' => 1],
-        ]);
-        DB::connection('legacy_mysql')->table('shop_order_transaction')->insert([
-            [
-                'id' => 900, 'shop_id' => 1,
-                'shop_order_transaction_total_price' => 400,
-                'date' => '2026-10-04',
-            ],
-            [
-                'id' => 901, 'shop_id' => 2,
-                'shop_order_transaction_total_price' => 100,
-                'date' => '2026-10-04',
-            ],
+        config(['services.bakingstore.integration_key' => 'shared-refund-key']);
+        Http::fake([
+            'http://commonwealth.test/api/integrations/accounting/customer-order-refund-candidates' => Http::response([
+                'data' => [[
+                    'external_order_id' => 900,
+                    'order_date' => '2026-10-04',
+                    'order_total' => '400.0000',
+                ]],
+                'total_count' => 1,
+            ]),
         ]);
 
-        try {
-            $this->postJson('/api/shopOrderTransaction/fetchOnlineShopOrderRefundTransactionListV2', [
+        $this->postJson('/api/shopOrderTransaction/fetchOnlineShopOrderRefundTransactionListV2', [
+                'branch_id' => $branchId,
                 'date_from' => '2026-10-01',
                 'date_to' => '2026-10-31',
             ])->assertOk()
@@ -94,8 +79,8 @@ class IntegratedCustomerOrderTest extends TestCase
                 ->assertJsonPath('data.0.payment_method_name', 'Cash')
                 ->assertJsonPath('data.0.financial_account_name', 'Cash Store');
 
-            $refund = $this->postJson('/api/customer-refunds', [
-                'branch_id' => $paymentResponse->json('invoice.branch_id'),
+        $refund = $this->postJson('/api/customer-refunds', [
+                'branch_id' => $branchId,
                 'transaction_id' => 900,
                 'recipient_name' => 'Juan Customer',
                 'reference' => 'CASH-REFUND-900',
@@ -105,22 +90,29 @@ class IntegratedCustomerOrderTest extends TestCase
                 ->assertJsonPath('recipient_name', 'Juan Customer')
                 ->assertJsonPath('original_payment_id', $paymentResponse->json('data.0.id'));
 
-            $this->assertDatabaseHas('customer_refunds', [
+        $this->assertDatabaseHas('customer_refunds', [
                 'id' => $refund->json('id'),
-                'branch_id' => $paymentResponse->json('invoice.branch_id'),
+                'branch_id' => $branchId,
                 'amount' => 100,
                 'recipient_name' => 'Juan Customer',
                 'reference' => 'CASH-REFUND-900',
                 'status' => 'posted',
             ]);
-            $this->postJson('/api/customer-refunds', [
-                'branch_id' => $paymentResponse->json('invoice.branch_id'),
+        $this->postJson('/api/customer-refunds', [
+                'branch_id' => $branchId,
                 'transaction_id' => 900,
             ])->assertUnprocessable()
                 ->assertJsonValidationErrors('transaction_id');
-        } finally {
-            DB::purge('legacy_mysql');
-        }
+
+        Http::assertSent(function ($request) {
+            $payload = $request->data();
+
+            return $request->url()
+                === 'http://commonwealth.test/api/integrations/accounting/customer-order-refund-candidates'
+                && $request->hasHeader('X-Accounting-Integration-Key', 'shared-refund-key')
+                && (($payload['transaction_id'] ?? null) === 900
+                    || ($payload['transaction_ids'] ?? null) === [900]);
+        });
     }
 
     public function test_branch_shop_order_payment_is_upserted_and_posted_centrally(): void
@@ -342,8 +334,28 @@ class IntegratedCustomerOrderTest extends TestCase
             ->assertJsonPath('total_count', 0)
             ->assertJsonCount(0, 'data');
 
+        $branchId = $response->json('invoice.branch_id');
+        ShopBranchIntegration::create([
+            'branch_id' => $branchId,
+            'source_key' => 'bakingstore-branch-1',
+            'display_name' => 'MDR Commonwealth',
+            'external_branch_id' => 2,
+            'api_base_url' => 'http://commonwealth.test/api',
+            'is_active' => true,
+        ]);
+        config(['services.bakingstore.integration_key' => 'shared-refund-key']);
+        Http::fake([
+            'http://commonwealth.test/api/integrations/accounting/customer-order-refund-candidates' => Http::response([
+                'data' => [[
+                    'external_order_id' => 901,
+                    'order_date' => '2026-11-30',
+                    'order_total' => '2540.0000',
+                ]],
+            ]),
+        ]);
+
         $this->postJson('/api/customer-refunds', [
-            'branch_id' => $response->json('invoice.branch_id'),
+            'branch_id' => $branchId,
             'transaction_id' => 901,
         ])->assertUnprocessable()
             ->assertJsonValidationErrors('transaction_id');

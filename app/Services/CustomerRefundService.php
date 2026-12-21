@@ -20,6 +20,8 @@ use Illuminate\Validation\ValidationException;
 
 class CustomerRefundService
 {
+    public function __construct(private BranchCustomerOrderGateway $branchOrders) {}
+
     public function create(array $data, ?int $userId): CustomerRefund
     {
         return DB::transaction(function () use ($data, $userId) {
@@ -281,13 +283,10 @@ class CustomerRefundService
             ]);
         }
 
-        $order = DB::connection('legacy_mysql')
-            ->table('shop_order_transaction as sot')
-            ->join('shop', 'shop.id', '=', 'sot.shop_id')
-            ->where('shop.shop_type_id', 3)
-            ->where('sot.id', $transactionId)
-            ->select('sot.shop_order_transaction_total_price as total_amount')
-            ->first();
+        $order = collect($this->branchOrders->refundOrders(
+            branchId: $branch->id,
+            transactionId: $transactionId,
+        ))->first();
 
         if (! $order) {
             throw ValidationException::withMessages([
@@ -313,7 +312,7 @@ class CustomerRefundService
         }, '0.0000');
         $refunded = (string) $invoice->refunds()->where('status', 'posted')->sum('amount');
         $netReceived = bcsub($received, $refunded, 4);
-        $amount = bcsub($netReceived, (string) $order->total_amount, 4);
+        $amount = bcsub($netReceived, (string) $order['order_total'], 4);
 
         if (bccomp($amount, '0', 4) !== 1) {
             throw ValidationException::withMessages([

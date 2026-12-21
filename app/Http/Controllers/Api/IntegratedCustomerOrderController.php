@@ -39,6 +39,7 @@ class IntegratedCustomerOrderController extends Controller
     {
         $data = $request->validate([
             'source' => ['sometimes', 'string', 'max:50'],
+            'branch_id' => ['sometimes', 'integer', 'min:1'],
             'date_from' => ['sometimes', 'date_format:Y-m-d'],
             'date_to' => ['sometimes', 'date_format:Y-m-d', 'after_or_equal:date_from'],
             'orders' => ['sometimes', 'array', 'max:500'],
@@ -50,8 +51,9 @@ class IntegratedCustomerOrderController extends Controller
         $source = $data['source'] ?? 'bakingstore-branch-1';
         $candidates = array_key_exists('orders', $data)
             ? $this->orders->refundCandidates($source, $data['orders'])
-            : $this->orders->refundCandidatesFromLegacy(
-                $source,
+            : $this->orders->refundCandidatesFromBranch(
+                $data['branch_id'] ?? null,
+                $data['source'] ?? null,
                 $data['date_from'] ?? null,
                 $data['date_to'] ?? null,
             );
