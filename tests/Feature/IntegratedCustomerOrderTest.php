@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
@@ -44,9 +45,18 @@ class IntegratedCustomerOrderTest extends TestCase
             'idempotency_key' => (string) Str::uuid(),
         ])->assertCreated();
 
-        $branchId = $paymentResponse->json('invoice.branch_id');
+        $transactionBranchId = $paymentResponse->json('invoice.branch_id');
+        $integrationBranch = Branch::create([
+            'code' => 'QC-INTEGRATION',
+            'name' => 'Quezon City Integration',
+            'inventory_account_id' => ChartAccount::create(['code' => 'QC-INV', 'name' => 'QC Inventory', 'type' => 'asset'])->id,
+            'due_from_account_id' => ChartAccount::create(['code' => 'QC-DF', 'name' => 'QC Due From', 'type' => 'asset'])->id,
+            'due_to_account_id' => ChartAccount::create(['code' => 'QC-DT', 'name' => 'QC Due To', 'type' => 'liability'])->id,
+            'is_active' => true,
+        ]);
+        $integrationBranchId = $integrationBranch->id;
         ShopBranchIntegration::create([
-            'branch_id' => $branchId,
+            'branch_id' => $integrationBranchId,
             'source_key' => 'bakingstore-branch-1',
             'display_name' => 'Quezon City',
             'external_branch_id' => 2,
@@ -66,7 +76,7 @@ class IntegratedCustomerOrderTest extends TestCase
         ]);
 
         $this->postJson('/api/shopOrderTransaction/fetchOnlineShopOrderRefundTransactionListV2', [
-                'branch_id' => $branchId,
+                'branch_id' => $integrationBranchId,
                 'date_from' => '2026-10-01',
                 'date_to' => '2026-10-31',
             ])->assertOk()
@@ -75,12 +85,13 @@ class IntegratedCustomerOrderTest extends TestCase
                 ->assertJsonPath('data.0.total_amount', '400.0000')
                 ->assertJsonPath('data.0.total_account', '500.0000')
                 ->assertJsonPath('data.0.refund_amount', '100.0000')
+                ->assertJsonPath('data.0.branch_id', $transactionBranchId)
                 ->assertJsonPath('data.0.customer_name', 'Juan Customer')
                 ->assertJsonPath('data.0.payment_method_name', 'Cash')
                 ->assertJsonPath('data.0.financial_account_name', 'Cash Store');
 
         $refund = $this->postJson('/api/customer-refunds', [
-                'branch_id' => $branchId,
+                'branch_id' => $integrationBranchId,
                 'transaction_id' => 900,
                 'recipient_name' => 'Juan Customer',
                 'reference' => 'CASH-REFUND-900',
@@ -92,14 +103,14 @@ class IntegratedCustomerOrderTest extends TestCase
 
         $this->assertDatabaseHas('customer_refunds', [
                 'id' => $refund->json('id'),
-                'branch_id' => $branchId,
+                'branch_id' => $transactionBranchId,
                 'amount' => 100,
                 'recipient_name' => 'Juan Customer',
                 'reference' => 'CASH-REFUND-900',
                 'status' => 'posted',
             ]);
         $this->postJson('/api/customer-refunds', [
-                'branch_id' => $branchId,
+                'branch_id' => $integrationBranchId,
                 'transaction_id' => 900,
             ])->assertUnprocessable()
                 ->assertJsonValidationErrors('transaction_id');

@@ -2,7 +2,6 @@
 
 namespace App\Services;
 
-use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\CustomerRefund;
 use App\Models\CustomerPaymentExcessAllocation;
@@ -14,6 +13,7 @@ use App\Models\JournalLine;
 use App\Models\Payment;
 use App\Models\PaymentMethod;
 use App\Models\SalesInvoice;
+use App\Models\ShopBranchIntegration;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -270,11 +270,21 @@ class CustomerRefundService
 
     private function customerOrderRefundData(int $branchId, int $transactionId): array
     {
-        $branch = Branch::findOrFail($branchId);
+        $integration = ShopBranchIntegration::query()
+            ->where('branch_id', $branchId)
+            ->where('is_active', true)
+            ->whereHas('branch', fn ($branch) => $branch->where('is_active', true))
+            ->first();
+
+        if (! $integration) {
+            throw ValidationException::withMessages([
+                'branch_id' => 'The selected branch is not mapped to an active Baking Store integration.',
+            ]);
+        }
+
         $invoice = SalesInvoice::query()
-            ->where('branch_id', $branch->id)
             ->where('legacy_id', $transactionId)
-            ->where('legacy_source', 'like', '%.shop_order_transaction')
+            ->where('legacy_source', $integration->source_key.'.shop_order_transaction')
             ->first();
 
         if (! $invoice) {
@@ -284,7 +294,7 @@ class CustomerRefundService
         }
 
         $order = collect($this->branchOrders->refundOrders(
-            branchId: $branch->id,
+            branchId: $integration->branch_id,
             transactionId: $transactionId,
         ))->first();
 
