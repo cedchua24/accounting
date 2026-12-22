@@ -24,6 +24,16 @@ class FinancialAccountTransferTest extends TestCase
         $equity = ChartAccount::create(['code' => '3000', 'name' => 'Opening Equity', 'type' => 'equity']);
         $gcash = $this->account('GCash Ced', 'e_wallet', $gcashLedger);
         $bdo = $this->account('BDO Ced', 'bank_account', $bdoLedger);
+        $gcash->applications()->delete();
+        $gcash->applications()->create([
+            'application' => FinancialAccountApplication::PURCHASE_ORDER_PAYMENT,
+            'source' => 'manual',
+        ]);
+        $bdo->applications()->delete();
+        $bdo->applications()->create([
+            'application' => FinancialAccountApplication::CUSTOMER_RECEIPT,
+            'source' => 'manual',
+        ]);
 
         $opening = JournalEntry::create([
             'kind' => 'payment', 'number' => 'OPENING-BALANCES', 'entry_date' => '2026-10-04',

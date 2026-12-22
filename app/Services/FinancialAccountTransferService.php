@@ -4,7 +4,6 @@ namespace App\Services;
 
 use App\Models\ChartAccount;
 use App\Models\FinancialAccount;
-use App\Models\FinancialAccountApplication;
 use App\Models\FinancialAccountTransfer;
 use App\Models\JournalLine;
 use Illuminate\Support\Facades\DB;
@@ -156,10 +155,6 @@ class FinancialAccountTransferService
         if (! $account || ! $account->is_active || $account->currency !== $currency
             || $account->kind === 'credit_card' || $account->chartAccount?->type !== 'asset' || ! $directionAllowed) {
             throw ValidationException::withMessages([$field => 'Select an active, direction-enabled asset account in the transfer currency.']);
-        }
-        if ($account->applications->isNotEmpty()
-            && ! $account->applications->contains('application', FinancialAccountApplication::ACCOUNT_TRANSFER)) {
-            throw ValidationException::withMessages([$field => 'This account is not enabled for account transfers.']);
         }
     }
 
