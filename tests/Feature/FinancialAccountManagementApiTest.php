@@ -12,6 +12,7 @@ use App\Models\User;
 use App\Models\UserAccount;
 use Illuminate\Database\QueryException;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 use Laravel\Sanctum\Sanctum;
 use Tests\TestCase;
 
@@ -211,6 +212,31 @@ class FinancialAccountManagementApiTest extends TestCase
             ->assertJsonPath('user_account.name', 'Example Company');
 
         $this->assertSame('Bank Account', $account->fresh()->name);
+    }
+
+    public function test_full_edit_requires_account_number_without_decrypting_legacy_ciphertext(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $account = $this->createBankAccount();
+
+        DB::table('financial_accounts')->where('id', $account->id)->update([
+            'account_number' => 'ciphertext-from-another-application-key',
+        ]);
+
+        $this->patchJson("/api/financial-accounts/{$account->id}", [
+            'kind' => 'bank_account',
+            'name' => 'Updated Account',
+        ])->assertUnprocessable()
+            ->assertJsonValidationErrors('account_number');
+
+        $this->patchJson("/api/financial-accounts/{$account->id}", [
+            'kind' => 'bank_account',
+            'name' => 'Updated Account',
+            'account_number' => '1234567890',
+        ])->assertOk()
+            ->assertJsonPath('masked_account_number', '•••• 7890');
+
+        $this->assertSame('1234567890', $account->fresh()->account_number);
     }
 
     public function test_restricted_account_requires_branch_access_when_scope_is_changed(): void

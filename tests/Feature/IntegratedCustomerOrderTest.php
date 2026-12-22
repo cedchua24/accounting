@@ -33,6 +33,10 @@ class IntegratedCustomerOrderTest extends TestCase
             'application' => FinancialAccountApplication::CUSTOMER_RECEIPT,
             'source' => 'manual',
         ]);
+        $account->applications()->create([
+            'application' => FinancialAccountApplication::CUSTOMER_REFUND,
+            'source' => 'manual',
+        ]);
         $method = PaymentMethod::create(['code' => 'CASH', 'name' => 'Cash', 'type' => 'cash']);
 
         $paymentResponse = $this->postJson('/api/integrations/customer-order/payments', [
@@ -93,6 +97,8 @@ class IntegratedCustomerOrderTest extends TestCase
         $refund = $this->postJson('/api/customer-refunds', [
                 'branch_id' => $integrationBranchId,
                 'transaction_id' => 900,
+                'financial_account_id' => $account->id,
+                'payment_method_id' => $method->id,
                 'recipient_name' => 'Juan Customer',
                 'reference' => 'CASH-REFUND-900',
             ])->assertCreated()
@@ -112,6 +118,8 @@ class IntegratedCustomerOrderTest extends TestCase
         $this->postJson('/api/customer-refunds', [
                 'branch_id' => $integrationBranchId,
                 'transaction_id' => 900,
+                'financial_account_id' => $account->id,
+                'payment_method_id' => $method->id,
             ])->assertUnprocessable()
                 ->assertJsonValidationErrors('transaction_id');
 
@@ -368,6 +376,8 @@ class IntegratedCustomerOrderTest extends TestCase
         $this->postJson('/api/customer-refunds', [
             'branch_id' => $branchId,
             'transaction_id' => 901,
+            'financial_account_id' => $gCashAccount->id,
+            'payment_method_id' => $gCashMethod->id,
         ])->assertUnprocessable()
             ->assertJsonValidationErrors('transaction_id');
 

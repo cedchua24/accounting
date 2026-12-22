@@ -27,14 +27,15 @@ class CustomerRefundService
         return DB::transaction(function () use ($data, $userId) {
             $fromCustomerOrder = isset($data['transaction_id']);
             if (isset($data['transaction_id'])) {
-                $destination = collect($data)->only([
-                    'recipient_name', 'payout_method', 'destination_institution', 'destination_account_name',
+                $selection = collect($data)->only([
+                    'financial_account_id', 'payment_method_id', 'recipient_name', 'payout_method',
+                    'destination_institution', 'destination_account_name',
                     'destination_account_identifier', 'transaction_fee', 'payout_reference', 'reference',
                 ])->all();
                 $data = [...$this->customerOrderRefundData(
                     (int) $data['branch_id'],
                     (int) $data['transaction_id'],
-                ), ...array_filter($destination, fn ($value) => $value !== null && $value !== '')];
+                ), ...array_filter($selection, fn ($value) => $value !== null && $value !== '')];
             }
 
             if (! empty($data['idempotency_key'])) {
@@ -375,8 +376,8 @@ class CustomerRefundService
             || $account->kind === 'credit_card' || $account->chartAccount?->type !== 'asset'
             || ! $account->usable_for_payments
             || ! $account->isAvailableToBranch((int) $refund->branch_id)
-            || ($applications->isNotEmpty() && ! $applications->contains(FinancialAccountApplication::CUSTOMER_RECEIPT))) {
-            throw ValidationException::withMessages(['financial_account_id' => 'Select an available customer-receipt cash, bank, or e-wallet account.']);
+            || ($applications->isNotEmpty() && ! $applications->contains(FinancialAccountApplication::CUSTOMER_REFUND))) {
+            throw ValidationException::withMessages(['financial_account_id' => 'Select an available customer-refund cash, bank, or e-wallet account.']);
         }
         $methodMatchesAccount = in_array($account->kind, $method->compatibleFundingAccountKinds(), true);
         if (! $method->is_active || $method->creates_obligation

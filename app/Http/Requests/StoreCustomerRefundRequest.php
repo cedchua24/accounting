@@ -21,16 +21,14 @@ class StoreCustomerRefundRequest extends FormRequest
             'transaction_id' => ['nullable', 'integer', 'min:1'],
             'original_payment_id' => [Rule::requiredIf(! $fromCustomerOrder), 'nullable', 'exists:payments,id'],
             'financial_account_id' => [
-                Rule::requiredIf(! $fromCustomerOrder),
-                'nullable',
+                'required',
                 Rule::exists('financial_accounts', 'id')->where(fn ($query) => $query
                     ->where('is_active', true)
                     ->where('usable_for_payments', true)
                     ->whereIn('kind', ['cash', 'bank_account', 'checking_account', 'e_wallet'])),
             ],
             'payment_method_id' => [
-                Rule::requiredIf(! $fromCustomerOrder),
-                'nullable',
+                'required',
                 Rule::exists('payment_methods', 'id')->where(fn ($query) => $query
                     ->where('is_active', true)
                     ->where('creates_obligation', false)

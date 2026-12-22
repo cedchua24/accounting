@@ -30,6 +30,10 @@ class CustomerRefundTest extends TestCase
             'application' => FinancialAccountApplication::CUSTOMER_RECEIPT,
             'source' => 'manual',
         ]);
+        $account->applications()->create([
+            'application' => FinancialAccountApplication::CUSTOMER_REFUND,
+            'source' => 'manual',
+        ]);
         $method = PaymentMethod::create(['code' => 'EWALLET', 'name' => 'E-Wallet', 'type' => 'e_wallet']);
 
         $paymentResponse = $this->postJson('/api/integrations/customer-order/payments', [
@@ -154,6 +158,10 @@ class CustomerRefundTest extends TestCase
                 'application' => FinancialAccountApplication::CUSTOMER_RECEIPT,
                 'source' => 'manual',
             ]);
+            $account->applications()->create([
+                'application' => FinancialAccountApplication::CUSTOMER_REFUND,
+                'source' => 'manual',
+            ]);
             $method = PaymentMethod::create([
                 'code' => 'REFUND-'.$suffix,
                 'name' => $suffix,
@@ -266,6 +274,10 @@ class CustomerRefundTest extends TestCase
         ]);
         $cash->applications()->create([
             'application' => FinancialAccountApplication::CUSTOMER_RECEIPT,
+            'source' => 'manual',
+        ]);
+        $cash->applications()->create([
+            'application' => FinancialAccountApplication::CUSTOMER_REFUND,
             'source' => 'manual',
         ]);
         $cashMethod = PaymentMethod::create(['code' => 'CASH', 'name' => 'Cash', 'type' => 'cash']);
