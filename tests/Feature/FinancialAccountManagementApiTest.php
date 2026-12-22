@@ -214,7 +214,7 @@ class FinancialAccountManagementApiTest extends TestCase
         $this->assertSame('Bank Account', $account->fresh()->name);
     }
 
-    public function test_full_edit_requires_account_number_without_decrypting_legacy_ciphertext(): void
+    public function test_full_edit_keeps_a_stored_account_number_without_decrypting_legacy_ciphertext(): void
     {
         Sanctum::actingAs(User::factory()->create());
         $account = $this->createBankAccount();
@@ -226,8 +226,14 @@ class FinancialAccountManagementApiTest extends TestCase
         $this->patchJson("/api/financial-accounts/{$account->id}", [
             'kind' => 'bank_account',
             'name' => 'Updated Account',
-        ])->assertUnprocessable()
-            ->assertJsonValidationErrors('account_number');
+        ])->assertOk()
+            ->assertJsonPath('name', 'Updated Account')
+            ->assertJsonPath('masked_account_number', '•••• 7890');
+
+        $this->assertSame(
+            'ciphertext-from-another-application-key',
+            DB::table('financial_accounts')->where('id', $account->id)->value('account_number')
+        );
 
         $this->patchJson("/api/financial-accounts/{$account->id}", [
             'kind' => 'bank_account',

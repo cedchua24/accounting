@@ -23,15 +23,12 @@ class UpdateFinancialAccountRequest extends FormRequest
         $effectiveHolderId = $this->input('account_holder', $account->account_holder);
         $requiresInstitution = $kind !== 'cash'
             && ($this->has('financial_institution_id') || ! $account->financial_institution_id);
-        // Full edit forms submit the account kind, so require the complete
-        // account number again and encrypt it with the active application key.
-        // A narrow PATCH may omit both fields and keep the stored ciphertext.
         // Inspect the raw value here: reading the cast value would try to
-        // decrypt legacy ciphertext before validation can report the required
-        // field cleanly.
+        // decrypt legacy ciphertext during an unrelated settings update.
+        // Existing ciphertext may be kept; only accounts without a stored
+        // number must provide one.
         $hasStoredAccountNumber = filled($account->getRawOriginal('account_number'));
-        $requiresAccountNumber = $kind !== 'cash'
-            && ($this->has('kind') || ! $hasStoredAccountNumber);
+        $requiresAccountNumber = $kind !== 'cash' && ! $hasStoredAccountNumber;
         $isNewCreditCard = $kind === 'credit_card' && $account->kind !== 'credit_card';
         $allowedApplicationIds = FinancialAccountType::query()
             ->where('code', $kind)
