@@ -222,14 +222,73 @@ class IntegratedPurchaseOrderService
     private function summary(PurchaseOrder $purchaseOrder): array
     {
         $purchaseOrder->loadMissing($this->summaryRelations());
-        $posted = $purchaseOrder->payments->where('status', 'posted')->sum(fn ($payment) => (float) $payment->amount);
+        $payments = $purchaseOrder->payments->each(function (Payment $payment): void {
+            $payment->setAttribute('settlement_status', $this->settlementStatus($payment));
+        });
+        $postedPayments = $payments->where('status', 'posted');
+        $posted = $postedPayments->sum(fn ($payment) => (float) $payment->amount);
+        $settled = $postedPayments->sum(fn (Payment $payment) => $this->settledAmount($payment));
+        $balance = number_format(max(0, (float) $purchaseOrder->total_amount - $posted), 4, '.', '');
+        $status = match (true) {
+            $postedPayments->isEmpty() => 'pending',
+            bccomp($balance, '0', 4) > 0 => 'partially_paid',
+            $postedPayments->contains('settlement_status', 'payment_recorded') => 'payment_recorded',
+            default => 'completed',
+        };
 
         return [
             'purchase_order' => $purchaseOrder,
-            'data' => $purchaseOrder->payments->values(),
+            'data' => $payments->values(),
             'total_payment' => number_format($posted, 4, '.', ''),
-            'balance' => number_format(max(0, (float) $purchaseOrder->total_amount - $posted), 4, '.', ''),
+            'settled_payment' => number_format($settled, 4, '.', ''),
+            'balance' => $balance,
+            'settlement_status' => $status,
         ];
+    }
+
+    private function settledAmount(Payment $payment): float
+    {
+        if ($payment->settlement_status === 'completed') {
+            return (float) $payment->amount;
+        }
+
+        return $payment->lines->sum(function ($line) use ($payment): float {
+            if ($line->paymentMethod?->type === 'cheque') {
+                return $payment->cheque?->status === 'paid' ? (float) $line->amount : 0.0;
+            }
+
+            if ($line->financialAccount?->kind === 'credit_card' || $line->paymentMethod?->type === 'credit_card') {
+                // Only fully settled statements can be attributed to their individual charges.
+                return min((float) $line->amount, $line->obligationCharges
+                    ->filter(fn ($charge) => $charge->obligation?->status === 'paid')
+                    ->sum(fn ($charge) => (float) $charge->amount));
+            }
+
+            return (float) $line->amount;
+        });
+    }
+
+    private function settlementStatus(Payment $payment): string
+    {
+        if ($payment->status !== 'posted') {
+            return $payment->status;
+        }
+
+        foreach ($payment->lines as $line) {
+            if ($line->paymentMethod?->type === 'cheque' && $payment->cheque?->status !== 'paid') {
+                return 'payment_recorded';
+            }
+
+            if ($line->financialAccount?->kind === 'credit_card' || $line->paymentMethod?->type === 'credit_card') {
+                $charges = $line->obligationCharges;
+                if ($charges->count() !== max(1, (int) $line->installment_count)
+                    || $charges->contains(fn ($charge) => $charge->obligation?->status !== 'paid')) {
+                    return 'payment_recorded';
+                }
+            }
+        }
+
+        return 'completed';
     }
 
     private function summaryRelations(): array
@@ -237,7 +296,7 @@ class IntegratedPurchaseOrderService
         return [
             'branch', 'supplier',
             'payments' => fn ($query) => $query
-                ->with('lines.financialAccount.institution', 'lines.financialAccount.userAccount', 'lines.paymentMethod', 'lines.obligationCharges.obligation')
+                ->with('cheque', 'lines.financialAccount.institution', 'lines.financialAccount.userAccount', 'lines.paymentMethod', 'lines.obligationCharges.obligation')
                 ->latest('payment_date')->latest('id'),
         ];
     }

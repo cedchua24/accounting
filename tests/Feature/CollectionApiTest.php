@@ -19,6 +19,39 @@ class CollectionApiTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_unconfirmed_report_only_returns_unconfirmed_posted_lines_for_the_mapped_branch(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$branch, $offset, $wallet, $method, $customer, $invoice] = $this->references();
+        $otherBranch = $branch->replicate()->fill(['code' => 'CALOOCAN', 'name' => 'Caloocan']);
+        $otherBranch->save();
+        $lineData = ['financial_account_id' => $wallet->id, 'payment_method_id' => $method->id, 'amount' => 100];
+
+        $payment = $this->payment($branch, $offset, $customer, $invoice, 'PAY-TEST', '2026-11-11', 200);
+        $pending = $payment->lines()->create($lineData);
+        $payment->lines()->create($lineData + ['confirmed_at' => '2026-11-11 11:40:00']);
+        $this->payment($otherBranch, $offset, $customer, $invoice, 'PAY-OTHER', '2026-11-11', 100)
+            ->lines()->create($lineData);
+        $this->payment($branch, $offset, $customer, $invoice, 'PAY-DRAFT', '2026-11-11', 100, 'draft')
+            ->lines()->create($lineData);
+
+        $url = '/api/integrations/unconfirmed-customer-payments';
+        $this->getJson($url.'?branch_id='.$branch->id)->assertUnprocessable()
+            ->assertJsonValidationErrors('external_branch');
+
+        $this->withHeaders([
+            'X-Accounting-Source' => 'bakingstore-branch-1',
+            'X-External-Branch-Id' => '5',
+        ])->getJson($url.'?branch_id='.$otherBranch->id)
+            ->assertOk()
+            ->assertJsonCount(1, 'data')
+            ->assertJsonPath('data.0.id', $pending->id)
+            ->assertJsonPath('data.0.external_order_id', 80646)
+            ->assertJsonPath('data.0.branch_name', 'MDR Commonwealth')
+            ->assertJsonPath('data.0.account.id', $wallet->id)
+            ->assertJsonPath('data.0.amount', '100.0000');
+    }
+
     public function test_it_lists_live_customer_collections_with_receiving_details_and_summary(): void
     {
         $user = User::factory()->create(['name' => 'Confirmer']);

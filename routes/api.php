@@ -207,6 +207,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/integrations/expenses/summaries', [IntegratedExpenseController::class, 'summaries']);
     Route::post('/integrations/expenses/cancel', [IntegratedExpenseController::class, 'cancel']);
     Route::get('/integrations/customer-payment-reconciliation', [CustomerPaymentReconciliationController::class, 'index']);
+    Route::get('/integrations/unconfirmed-customer-payments', [CustomerPaymentReconciliationController::class, 'unconfirmed']);
     Route::put('/integrations/customer-payment-lines/{paymentLine}/confirmation', [CustomerPaymentReconciliationController::class, 'update']);
     Route::apiResource('interbranch-orders', InterbranchOrderController::class);
     Route::post('/interbranch-orders/{interbranchOrder}/post', [InterbranchOrderController::class, 'post']);

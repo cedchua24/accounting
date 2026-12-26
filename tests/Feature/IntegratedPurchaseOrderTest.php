@@ -3,8 +3,10 @@
 namespace Tests\Feature;
 
 use App\Models\ChartAccount;
+use App\Models\Cheque;
 use App\Models\FinancialAccount;
 use App\Models\FinancialAccountApplication;
+use App\Models\PaymentObligation;
 use App\Models\PaymentMethod;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -44,7 +46,10 @@ class IntegratedPurchaseOrderTest extends TestCase
         $response = $this->postJson('/api/integrations/purchase-order/payments', $payload)
             ->assertCreated()
             ->assertJsonPath('total_payment', '1000.0000')
+            ->assertJsonPath('settled_payment', '1000.0000')
             ->assertJsonPath('balance', '2750.0000')
+            ->assertJsonPath('settlement_status', 'partially_paid')
+            ->assertJsonPath('data.0.settlement_status', 'completed')
             ->assertJsonPath('purchase_order.legacy_id', 2813)
             ->assertJsonPath('data.0.status', 'posted');
         $paymentId = $response->json('data.0.id');
@@ -115,20 +120,54 @@ class IntegratedPurchaseOrderTest extends TestCase
             'payment_date' => '2026-11-12',
             'amount' => 44280.40,
             'currency' => 'PHP',
-            'installment_count' => 1,
+            'installment_count' => 2,
             'idempotency_key' => (string) Str::uuid(),
         ])->assertCreated()
             ->assertJsonPath('total_payment', '44280.4000')
+            ->assertJsonPath('settled_payment', '0.0000')
             ->assertJsonPath('balance', '0.0000')
+            ->assertJsonPath('settlement_status', 'payment_recorded')
             ->assertJsonPath('data.0.status', 'posted');
 
         $this->assertDatabaseHas('payment_obligations', [
             'type' => 'credit_card_statement',
             'financial_account_id' => $card->id,
-            'principal_amount' => 44280.4000,
+            'principal_amount' => 22140.2000,
         ]);
         $this->assertSame('44280.4000', $card->fresh()->current_balance);
         $this->assertSame('355719.6000', $card->fresh()->available_balance);
+
+        $fundingLedger = ChartAccount::create(['code' => '1014', 'name' => 'Card funding', 'type' => 'asset']);
+        $funding = FinancialAccount::create([
+            'name' => 'Card funding', 'kind' => 'bank_account', 'currency' => 'PHP',
+            'chart_account_id' => $fundingLedger->id, 'is_company_wide' => true,
+            'usable_for_payments' => true,
+        ]);
+        $funding->forceFill(['current_balance' => 50000])->save();
+        $transfer = PaymentMethod::create(['code' => 'ONLINE', 'name' => 'Online Transfer', 'type' => 'bank_transfer']);
+        $statements = PaymentObligation::where('financial_account_id', $card->id)->orderBy('statement_date')->get();
+        $this->assertCount(2, $statements);
+        $summaryUrl = '/api/integrations/purchase-order?source=bakingstore-branch-1&external_order_id=3014';
+
+        foreach ($statements as $index => $statement) {
+            $this->postJson("/api/credit-cards/{$card->id}/payments", [
+                'branch_id' => $statement->branch_id,
+                'funding_account_id' => $funding->id,
+                'payment_method_id' => $transfer->id,
+                'payment_date' => $statement->due_date->toDateString(),
+                'statement_id' => $statement->id,
+                'amount' => 22140.20,
+            ])->assertCreated();
+
+            $this->getJson($summaryUrl)->assertOk()
+                ->assertJsonPath('settlement_status', $index === 0 ? 'payment_recorded' : 'completed')
+                ->assertJsonPath('settled_payment', $index === 0 ? '22140.2000' : '44280.4000');
+        }
+
+        $this->postJson('/api/integrations/purchase-orders/summaries', [
+            'source' => 'bakingstore-branch-1',
+            'external_order_ids' => [3014],
+        ])->assertOk()->assertJsonPath('data.3014.settlement_status', 'completed');
     }
 
     public function test_cheque_payment_requires_a_due_date_and_does_not_require_an_available_balance(): void
@@ -179,6 +218,8 @@ class IntegratedPurchaseOrderTest extends TestCase
             'cheque_due_date' => '2026-12-12',
         ])->assertCreated()
             ->assertJsonPath('total_payment', '10000.0000')
+            ->assertJsonPath('settled_payment', '0.0000')
+            ->assertJsonPath('settlement_status', 'payment_recorded')
             ->assertJsonPath('balance', '0.0000');
         $paymentId = $response->json('data.0.id');
 
@@ -191,6 +232,25 @@ class IntegratedPurchaseOrderTest extends TestCase
             'amount' => 10000,
             'status' => 'pending',
         ]);
+
+        $cheque = Cheque::where('payment_id', $paymentId)->firstOrFail();
+        $checking->fresh()->forceFill(['current_balance' => 10000])->save();
+        $transfer = PaymentMethod::create(['code' => 'ONLINE', 'name' => 'Online Transfer', 'type' => 'bank_transfer']);
+        $this->postJson("/api/cheques/{$cheque->id}/settle", [
+            'settlement_date' => '2026-12-12',
+            'payment_method_id' => $transfer->id,
+            'financial_account_id' => $checking->id,
+        ])->assertOk()->assertJsonPath('status', 'paid');
+        $summaryUrl = '/api/integrations/purchase-order?source=bakingstore-branch-1&external_order_id=3015';
+        $this->getJson($summaryUrl)->assertOk()
+            ->assertJsonPath('settlement_status', 'completed')
+            ->assertJsonPath('settled_payment', '10000.0000');
+        $this->postJson("/api/cheques/{$cheque->id}/void-settlement", [
+            'reason' => 'Cheque clearing reversed',
+        ])->assertOk();
+        $this->getJson($summaryUrl)->assertOk()
+            ->assertJsonPath('settlement_status', 'payment_recorded')
+            ->assertJsonPath('settled_payment', '0.0000');
 
         $this->postJson("/api/payments/{$paymentId}/void", ['reason' => 'Supplier payment correction'])
             ->assertOk();

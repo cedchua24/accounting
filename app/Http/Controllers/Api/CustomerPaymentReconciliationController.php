@@ -5,10 +5,50 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\FinancialAccount;
 use App\Models\PaymentLine;
+use App\Services\ExternalBranchResolver;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
 
 class CustomerPaymentReconciliationController extends Controller
 {
+    public function unconfirmed(Request $request, ExternalBranchResolver $branches)
+    {
+        $integration = $branches->integrationFromHeaders($request);
+        if (! $integration) {
+            throw ValidationException::withMessages(['external_branch' => 'A mapped Baking Store branch is required.']);
+        }
+
+        return PaymentLine::query()
+            ->whereNull('confirmed_at')
+            ->whereHas('payment', fn ($payments) => $payments
+                ->where('branch_id', $integration->branch_id)
+                ->where('type', 'customer')
+                ->where('direction', 'inflow')
+                ->where('status', 'posted')
+                ->whereHas('salesInvoice', fn ($invoices) => $invoices
+                    ->where('legacy_source', $integration->source_key.'.shop_order_transaction')
+                    ->whereNotNull('legacy_id')))
+            ->with(['payment.salesInvoice', 'payment.counterparty', 'financialAccount.institution', 'paymentMethod'])
+            ->orderByDesc('id')
+            ->paginate(100)
+            ->through(fn (PaymentLine $line) => [
+                'id' => $line->id,
+                'external_order_id' => $line->payment->salesInvoice->legacy_id,
+                'customer_name' => $line->payment->counterparty?->name,
+                'branch_name' => $integration->display_name ?: $integration->branch->name,
+                'payment_date' => $line->payment->payment_date?->toDateString(),
+                'amount' => $line->amount,
+                'currency' => $line->payment->currency,
+                'account' => [
+                    'id' => $line->financialAccount->id,
+                    'name' => $line->financialAccount->name,
+                    'kind' => $line->financialAccount->kind,
+                    'institution' => $line->financialAccount->institution?->name,
+                ],
+                'payment_method' => $line->paymentMethod?->name,
+            ]);
+    }
+
     public function index(Request $request)
     {
         $data = $request->validate([

@@ -81,6 +81,11 @@ class Payment extends Model
         return $this->hasMany(PaymentLine::class);
     }
 
+    public function cheque()
+    {
+        return $this->hasOne(Cheque::class);
+    }
+
     public function counterparty()
     {
         return $this->belongsTo(Counterparty::class);
