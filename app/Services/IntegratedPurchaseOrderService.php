@@ -19,15 +19,15 @@ class IntegratedPurchaseOrderService
 {
     public function __construct(private PaymentPostingService $posting) {}
 
-    public function recordPayment(array $data, ?int $userId): array
+    public function recordPayment(array $data, ?int $userId, ?Branch $mappedBranch = null): array
     {
-        return DB::transaction(function () use ($data, $userId) {
+        return DB::transaction(function () use ($data, $userId, $mappedBranch) {
             $existing = Payment::where('idempotency_key', $data['idempotency_key'])->first();
             if ($existing) {
                 return $this->summary($existing->purchaseOrder);
             }
 
-            $branch = $this->branch($data);
+            $branch = $mappedBranch ?? $this->branch($data);
             $supplier = Counterparty::updateOrCreate(
                 ['legacy_source' => $data['source'].'.supplier', 'legacy_id' => $data['external_supplier_id']],
                 [
@@ -45,6 +45,11 @@ class IntegratedPurchaseOrderService
                 'legacy_source' => $data['source'].'.order_supplier_transaction',
                 'legacy_id' => $data['external_order_id'],
             ]);
+            if ($mappedBranch && $purchaseOrder->exists && (int) $purchaseOrder->branch_id !== $branch->id) {
+                throw ValidationException::withMessages([
+                    'external_branch' => 'This transaction is already linked to a different Accounting branch.',
+                ]);
+            }
             $paid = $purchaseOrder->exists
                 ? (float) $purchaseOrder->payments()->where('status', 'posted')->sum('amount')
                 : 0;

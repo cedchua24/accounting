@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreIntegratedExpenseRequest;
+use App\Services\ExternalBranchResolver;
 use App\Services\IntegratedExpenseService;
 use Illuminate\Http\Request;
 
@@ -11,12 +12,12 @@ class IntegratedExpenseController extends Controller
 {
     public function __construct(private IntegratedExpenseService $expenses) {}
 
-    public function store(StoreIntegratedExpenseRequest $request)
+    public function store(StoreIntegratedExpenseRequest $request, ExternalBranchResolver $branches)
     {
-        return response()->json(
-            $this->expenses->record($request->validated(), $request->user()->id),
-            201
-        );
+        $data = $request->validated();
+        $branch = $branches->forIntegratedWrite($request, $data['source'], (int) $data['external_branch_id']);
+
+        return response()->json($this->expenses->record($data, $request->user()->id, $branch), 201);
     }
 
     public function summaries(Request $request)

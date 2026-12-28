@@ -134,6 +134,60 @@ class IntegratedCustomerOrderTest extends TestCase
         });
     }
 
+    public function test_configured_caloocan_branch_is_used_even_when_order_has_another_shop_id(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        $branch = Branch::create([
+            'code' => 'MDR-CALOOCAN',
+            'name' => 'MDR-CALOOCAN',
+            'inventory_account_id' => ChartAccount::create(['code' => 'CAL-INV', 'name' => 'Inventory', 'type' => 'asset'])->id,
+            'due_from_account_id' => ChartAccount::create(['code' => 'CAL-DF', 'name' => 'Due From', 'type' => 'asset'])->id,
+            'due_to_account_id' => ChartAccount::create(['code' => 'CAL-DT', 'name' => 'Due To', 'type' => 'liability'])->id,
+            'is_active' => true,
+        ]);
+        ShopBranchIntegration::create([
+            'branch_id' => $branch->id,
+            'source_key' => 'bakingstore-branch-2',
+            'external_branch_id' => 8,
+            'is_active' => true,
+        ]);
+        $account = FinancialAccount::create([
+            'chart_account_id' => ChartAccount::create(['code' => 'CAL-CASH', 'name' => 'Cash', 'type' => 'asset'])->id,
+            'name' => 'Store Cash', 'kind' => 'cash', 'currency' => 'PHP',
+            'is_company_wide' => true, 'usable_for_receipts' => true,
+        ]);
+        $method = PaymentMethod::create(['code' => 'CASH', 'name' => 'Cash', 'type' => 'cash']);
+        $payload = [
+            'source' => 'bakingstore-branch-2',
+            'external_branch_id' => 5, 'branch_name' => 'MDR CALOOCAN',
+            'external_customer_id' => 15, 'customer_name' => 'Store Customer',
+            'external_order_id' => 900, 'order_date' => '2026-12-28', 'order_total' => 500,
+            'financial_account_id' => $account->id, 'payment_method_id' => $method->id,
+            'payment_date' => '2026-12-28', 'amount' => 500, 'currency' => 'PHP',
+            'idempotency_key' => (string) Str::uuid(),
+        ];
+        $url = '/api/integrations/customer-order/payments';
+
+        $this->postJson($url, $payload)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('external_branch');
+        $this->assertDatabaseCount('branches', 1);
+        $this->assertDatabaseCount('payments', 0);
+
+        $headers = ['X-Accounting-Source' => 'bakingstore-branch-2', 'X-External-Branch-Id' => '8'];
+        $this->postJson($url, array_replace($payload, ['source' => 'bakingstore-branch-1']), $headers)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('source');
+
+        $this->postJson($url, $payload, $headers)
+            ->assertCreated()
+            ->assertJsonPath('invoice.branch_id', $branch->id)
+            ->assertJsonPath('data.0.branch_id', $branch->id)
+            ->assertJsonPath('data.0.status', 'posted');
+        $this->assertDatabaseCount('branches', 1);
+        $this->assertDatabaseHas('branches', ['id' => $branch->id, 'name' => 'MDR-CALOOCAN', 'legacy_id' => null]);
+    }
+
     public function test_branch_shop_order_payment_is_upserted_and_posted_centrally(): void
     {
         Sanctum::actingAs(User::factory()->create());

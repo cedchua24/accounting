@@ -18,9 +18,9 @@ class IntegratedExpenseService
 {
     public function __construct(private PaymentPostingService $posting) {}
 
-    public function record(array $data, ?int $userId): array
+    public function record(array $data, ?int $userId, ?Branch $mappedBranch = null): array
     {
-        return DB::transaction(function () use ($data, $userId) {
+        return DB::transaction(function () use ($data, $userId, $mappedBranch) {
             if (! empty($data['idempotency_key'])) {
                 $existingPayment = Payment::where('idempotency_key', $data['idempotency_key'])->first();
                 if ($existingPayment?->expense) {
@@ -28,7 +28,7 @@ class IntegratedExpenseService
                 }
             }
 
-            $branch = $this->branch($data);
+            $branch = $mappedBranch ?? $this->branch($data);
             $masterSource = $data['master_source'] ?? $data['source'];
             $expenseItem = ! empty($data['external_expense_item_id'])
                 ? ExpenseItem::query()
@@ -54,6 +54,11 @@ class IntegratedExpenseService
                 'legacy_source' => $data['source'].'.expenses_transaction',
                 'legacy_id' => $data['external_expense_id'],
             ]);
+            if ($mappedBranch && $expense->exists && (int) $expense->branch_id !== $branch->id) {
+                throw ValidationException::withMessages([
+                    'external_branch' => 'This transaction is already linked to a different Accounting branch.',
+                ]);
+            }
             $alreadyPaid = $expense->exists
                 ? (float) $expense->payments()->where('status', 'posted')->sum('amount')
                 : 0;

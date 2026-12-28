@@ -14,6 +14,28 @@ class ExternalBranchResolver
         return $this->integrationFromHeaders($request)?->branch;
     }
 
+    public function forIntegratedWrite(Request $request, string $source, int $externalBranchId): ?Branch
+    {
+        $integration = $this->integrationFromHeaders($request);
+        if ($integration) {
+            if ($integration->source_key !== $source) {
+                throw ValidationException::withMessages([
+                    'source' => 'The transaction source must match the configured Accounting source.',
+                ]);
+            }
+
+            return $integration->branch;
+        }
+
+        // Calls from older integrations may omit branch headers. Configured
+        // sources still have to use one of their existing branch mappings.
+        if (ShopBranchIntegration::where('source_key', $source)->exists()) {
+            return $this->activeIntegration($source, $externalBranchId)->branch;
+        }
+
+        return null;
+    }
+
     public function integrationFromHeaders(Request $request): ?ShopBranchIntegration
     {
         $source = trim((string) $request->header('X-Accounting-Source', ''));
@@ -30,10 +52,16 @@ class ExternalBranchResolver
         }
 
         $sourceKey = str_ends_with($source, '.shop') ? substr($source, 0, -5) : $source;
+
+        return $this->activeIntegration($sourceKey, (int) $externalBranchId);
+    }
+
+    private function activeIntegration(string $source, int $externalBranchId): ShopBranchIntegration
+    {
         $integration = ShopBranchIntegration::query()
             ->with('branch')
-            ->where('source_key', $sourceKey)
-            ->where('external_branch_id', (int) $externalBranchId)
+            ->where('source_key', $source)
+            ->where('external_branch_id', $externalBranchId)
             ->where('is_active', true)
             ->whereHas('branch', fn ($branch) => $branch->where('is_active', true))
             ->first();

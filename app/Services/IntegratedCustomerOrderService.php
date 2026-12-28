@@ -24,15 +24,15 @@ class IntegratedCustomerOrderService
         private BranchCustomerOrderGateway $branchOrders,
     ) {}
 
-    public function recordPayment(array $data, ?int $userId): array
+    public function recordPayment(array $data, ?int $userId, ?Branch $mappedBranch = null): array
     {
-        return DB::transaction(function () use ($data, $userId) {
+        return DB::transaction(function () use ($data, $userId, $mappedBranch) {
             $existing = Payment::where('idempotency_key', $data['idempotency_key'])->first();
             if ($existing) {
                 return $this->summary($existing->salesInvoice);
             }
 
-            $branch = $this->branch($data);
+            $branch = $mappedBranch ?? $this->branch($data);
             $customer = Counterparty::updateOrCreate(
                 ['legacy_source' => $data['source'].'.customer', 'legacy_id' => $data['external_customer_id']],
                 [
@@ -49,6 +49,11 @@ class IntegratedCustomerOrderService
                 'legacy_source' => $data['source'].'.shop_order_transaction',
                 'legacy_id' => $data['external_order_id'],
             ]);
+            if ($mappedBranch && $invoice->exists && (int) $invoice->branch_id !== $branch->id) {
+                throw ValidationException::withMessages([
+                    'external_branch' => 'This transaction is already linked to a different Accounting branch.',
+                ]);
+            }
             $paid = $invoice->exists ? $this->appliedOrderPayments($invoice) : '0.0000';
             if ($invoice->exists && in_array($invoice->status, ['paid', 'refunded', 'cancelled'], true)) {
                 throw ValidationException::withMessages(['external_order_id' => 'This central customer order is already closed.']);

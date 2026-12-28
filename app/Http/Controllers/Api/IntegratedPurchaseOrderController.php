@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreIntegratedPurchaseOrderPaymentRequest;
+use App\Services\ExternalBranchResolver;
 use App\Services\IntegratedPurchaseOrderService;
 use Illuminate\Http\Request;
 
@@ -37,8 +38,11 @@ class IntegratedPurchaseOrderController extends Controller
         ]);
     }
 
-    public function store(StoreIntegratedPurchaseOrderPaymentRequest $request)
+    public function store(StoreIntegratedPurchaseOrderPaymentRequest $request, ExternalBranchResolver $branches)
     {
-        return response()->json($this->orders->recordPayment($request->validated(), $request->user()->id), 201);
+        $data = $request->validated();
+        $branch = $branches->forIntegratedWrite($request, $data['source'], (int) $data['external_branch_id']);
+
+        return response()->json($this->orders->recordPayment($data, $request->user()->id, $branch), 201);
     }
 }
