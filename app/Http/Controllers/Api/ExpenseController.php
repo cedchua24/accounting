@@ -6,8 +6,14 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreExpenseRequest;
 use App\Models\Expense;
 use App\Models\ExpenseItem;
+use App\Models\FinancialAccount;
+use App\Models\FinancialAccountApplication;
+use App\Models\PaymentMethod;
+use App\Services\PaymentPostingService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 class ExpenseController extends Controller
 {
@@ -56,10 +62,10 @@ class ExpenseController extends Controller
         return $expenses;
     }
 
-    public function store(StoreExpenseRequest $request)
+    public function store(StoreExpenseRequest $request, PaymentPostingService $posting)
     {
-        $expense = DB::transaction(function () use ($request) {
-            $data = $this->resolveItem($request->validated());
+        $expense = DB::transaction(function () use ($request, $posting) {
+            $data = $this->resolveItem($request->safe()->except(['payment']));
             $data['created_by'] = $request->user()?->id;
             $data['approval_status'] = $data['approval_status'] ?? 'approved';
             if ($data['approval_status'] === 'approved') {
@@ -67,10 +73,62 @@ class ExpenseController extends Controller
                 $data['approved_at'] = now();
             }
 
-            return Expense::create($data);
+            $expense = Expense::create($data);
+            if ($paymentDetails = $request->validated('payment')) {
+                $this->postInitialPayment($expense, $paymentDetails, $posting);
+            }
+
+            return $expense;
         });
 
-        return response()->json($this->present($expense->load($this->relations())), 201);
+        return response()->json($this->show($expense->refresh()), 201);
+    }
+
+    private function postInitialPayment(Expense $expense, array $details, PaymentPostingService $posting): void
+    {
+        if ($expense->approval_status !== 'approved') {
+            throw ValidationException::withMessages(['approval_status' => 'Approve the expense before posting its payment.']);
+        }
+
+        $account = FinancialAccount::with('applications')->lockForUpdate()->findOrFail($details['financial_account_id']);
+        $method = PaymentMethod::findOrFail($details['payment_method_id']);
+        $supportedKinds = match ($method->type) {
+            'cash', 'bank_transfer', 'e_wallet' => $method->compatibleFundingAccountKinds(),
+            'credit_card' => ['credit_card'],
+            default => [],
+        };
+        if (!$method->is_active || !in_array($account->kind, $supportedKinds, true)) {
+            throw ValidationException::withMessages(['payment.payment_method_id' => 'Select a supported method that matches the funding account.']);
+        }
+        if (!$account->is_active || $account->currency !== $expense->currency
+            || !$account->canPayForApplication(FinancialAccountApplication::EXPENSE_PAYMENT)
+            || ($expense->branch_id !== null && !$account->isAvailableToBranch((int) $expense->branch_id))) {
+            throw ValidationException::withMessages(['payment.financial_account_id' => 'Select an eligible expense payment account in the expense currency.']);
+        }
+        if (bccomp((string) $account->available_balance, (string) $expense->amount, 4) < 0) {
+            throw ValidationException::withMessages(['payment.financial_account_id' => 'The selected account has insufficient available funds or credit.']);
+        }
+
+        $payment = $expense->payments()->create([
+            'number' => 'PAY-'.Str::upper((string) Str::ulid()),
+            'branch_id' => $expense->branch_id,
+            'type' => 'expense',
+            'direction' => 'outflow',
+            'status' => 'draft',
+            'counterparty_id' => $expense->payee_id,
+            'offset_account_id' => $expense->chart_account_id,
+            'payment_date' => $details['payment_date'],
+            'currency' => $expense->currency,
+            'amount' => $expense->amount,
+            'created_by' => $expense->created_by,
+        ]);
+        $payment->lines()->create([
+            'financial_account_id' => $account->id,
+            'payment_method_id' => $method->id,
+            'amount' => $expense->amount,
+            'reference' => $expense->reference,
+        ]);
+        $posting->post($payment, $expense->created_by);
     }
 
     public function show(Expense $expense)

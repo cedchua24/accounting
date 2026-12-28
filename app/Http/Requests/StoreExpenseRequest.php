@@ -27,7 +27,11 @@ class StoreExpenseRequest extends FormRequest
         $id = $this->route('expense')?->id;
 
         return [
-            'branch_id' => ['required', Rule::exists('branches', 'id')->where('is_active', true)],
+            'branch_id' => ['nullable', Rule::exists('branches', 'id')->where('is_active', true)],
+            'payment' => ['sometimes', Rule::prohibitedIf($id !== null), 'array:payment_method_id,financial_account_id,payment_date', 'required_array_keys:payment_method_id,financial_account_id,payment_date'],
+            'payment.payment_method_id' => ['required_with:payment', 'integer', Rule::exists('payment_methods', 'id')->where('is_active', true)],
+            'payment.financial_account_id' => ['required_with:payment', 'integer', Rule::exists('financial_accounts', 'id')->where('is_active', true)],
+            'payment.payment_date' => ['required_with:payment', 'date'],
             'number' => ['required', 'string', 'max:50', Rule::unique('expenses')->ignore($id)],
             'payee_id' => ['nullable', 'exists:counterparties,id'],
             'expense_item_id' => [

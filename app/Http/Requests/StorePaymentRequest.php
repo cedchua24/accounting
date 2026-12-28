@@ -23,7 +23,7 @@ class StorePaymentRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'branch_id' => ['required', Rule::exists('branches', 'id')->where('is_active', true)],
+            'branch_id' => ['nullable', Rule::requiredIf($this->type !== 'expense'), Rule::exists('branches', 'id')->where('is_active', true)],
             'type' => ['required', Rule::in(['customer', 'purchase_order', 'expense', 'chart_account'])],
             'counterparty_id' => ['nullable', 'exists:counterparties,id'],
             'sales_invoice_id' => [Rule::requiredIf($this->type === 'customer'), 'nullable', 'exists:sales_invoices,id'],
@@ -63,7 +63,7 @@ class StorePaymentRequest extends FormRequest
                 if ($account && $this->type !== 'customer' && ! $account->usable_for_payments) {
                     $validator->errors()->add("lines.{$index}.financial_account_id", 'This account is not enabled for payments.');
                 }
-                if ($account && ! $account->isAvailableToBranch((int) $this->branch_id)) {
+                if ($account && $this->filled('branch_id') && ! $account->isAvailableToBranch((int) $this->branch_id)) {
                     $validator->errors()->add("lines.{$index}.financial_account_id", 'This financial account is not available to the selected branch.');
                 }
                 if ($account?->kind === 'credit_card' && $this->type === 'customer') {

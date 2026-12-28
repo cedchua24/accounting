@@ -72,7 +72,7 @@ class ExpenseLedgerController extends Controller
         return Expense::query()
             ->with([
                 'branch', 'payee', 'chartAccount', 'expenseItem.category.expenseType',
-                'creator', 'approver', 'payments.lines.paymentMethod',
+                'creator', 'approver', 'payments.lines.paymentMethod', 'payments.lines.financialAccount',
                 'financialAccount.institution', 'paymentObligation',
                 'financialAccountAdjustment',
                 'cheque', 'chequeSettlement',
@@ -121,6 +121,7 @@ class ExpenseLedgerController extends Controller
                 $type = $category?->expenseType;
                 $sourceType = $expense->source_type
                     ?: ($expense->legacy_source ? 'legacy_expense' : 'manual_expense');
+                $postedLines = $expense->payments->where('status', 'posted')->flatMap->lines;
 
                 return [
                     'register_id' => 'expense:'.$expense->id,
@@ -156,6 +157,8 @@ class ExpenseLedgerController extends Controller
                     'approved_by' => $expense->approver,
                     'approved_by_name' => $expense->approver?->name ?? $expense->approver?->username,
                     'payment_status' => $expense->status,
+                    'payment_method_names' => $postedLines->pluck('paymentMethod.name')->filter()->unique()->values(),
+                    'payment_account_names' => $postedLines->pluck('financialAccount.name')->filter()->unique()->values(),
                     'is_received' => (bool) $expense->is_received,
                     'source_type' => $sourceType,
                     'source_id' => $expense->source_id ?? $expense->legacy_id ?? $expense->id,

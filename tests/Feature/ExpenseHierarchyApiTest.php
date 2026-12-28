@@ -165,6 +165,54 @@ class ExpenseHierarchyApiTest extends TestCase
             ->assertJsonPath('status', 'posted');
     }
 
+    public function test_central_expense_posts_payment_without_a_branch(): void
+    {
+        Sanctum::actingAs(User::factory()->create());
+        [$account, $method] = $this->fundingAccount('cash');
+        $account->forceFill(['current_balance' => 1000])->save();
+        $item = ExpenseItem::where('system_key', 'BANK_SERVICE_CHARGE')->firstOrFail();
+        $payload = [
+            'number' => 'EXP-CENTRAL-001',
+            'expense_item_id' => $item->id,
+            'expense_date' => '2026-10-28',
+            'currency' => 'PHP',
+            'amount' => 750,
+            'approval_status' => 'pending',
+            'description' => 'Company-wide service charge',
+            'payment' => [
+                'financial_account_id' => $account->id,
+                'payment_method_id' => $method->id,
+                'payment_date' => '2026-10-28',
+            ],
+        ];
+
+        $this->postJson('/api/expenses', $payload)
+            ->assertUnprocessable()
+            ->assertJsonValidationErrors('approval_status');
+        $this->assertDatabaseMissing('expenses', ['number' => $payload['number']]);
+
+        $payload['approval_status'] = 'approved';
+        $expense = $this->postJson('/api/expenses', $payload)
+            ->assertCreated()
+            ->assertJsonPath('branch_id', null)
+            ->assertJsonPath('status', 'paid')
+            ->assertJsonPath('paid_amount', '750.0000')
+            ->assertJsonPath('payments.0.status', 'posted')
+            ->assertJsonPath('payments.0.branch_id', null)
+            ->assertJsonPath('payments.0.lines.0.payment_method_id', $method->id)
+            ->json();
+
+        $this->assertDatabaseHas('journal_lines', [
+            'branch_id' => null,
+            'chart_account_id' => $item->chart_account_id,
+            'debit' => 750,
+        ]);
+
+        $this->getJson('/api/expenses/ledger')
+            ->assertOk()
+            ->assertJsonFragment(['register_id' => 'expense:'.$expense['id'], 'payment_method_names' => [$method->name]]);
+    }
+
     public function test_expense_ledger_includes_loan_interest_once_as_read_only_system_rows(): void
     {
         Sanctum::actingAs(User::factory()->create());
