@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\Branch;
 use App\Models\ChartAccount;
 use App\Models\Counterparty;
+use App\Models\CustomerCreditApplication;
 use App\Models\CustomerRefund;
 use App\Models\CustomerPaymentExcessAllocation;
 use App\Models\FinancialAccount;
@@ -22,6 +23,8 @@ class IntegratedCustomerOrderService
     public function __construct(
         private PaymentPostingService $posting,
         private BranchCustomerOrderGateway $branchOrders,
+        private CustomerCreditService $credit,
+        private CustomerRefundService $customerRefunds,
     ) {}
 
     public function recordPayment(array $data, ?int $userId, ?Branch $mappedBranch = null): array
@@ -49,9 +52,20 @@ class IntegratedCustomerOrderService
                 'legacy_source' => $data['source'].'.shop_order_transaction',
                 'legacy_id' => $data['external_order_id'],
             ]);
+            if ($invoice->exists) {
+                $invoice = SalesInvoice::lockForUpdate()->findOrFail($invoice->id);
+            }
             if ($mappedBranch && $invoice->exists && (int) $invoice->branch_id !== $branch->id) {
                 throw ValidationException::withMessages([
                     'external_branch' => 'This transaction is already linked to a different Accounting branch.',
+                ]);
+            }
+            if ($invoice->exists
+                && ((int) $invoice->customer_id !== $customer->id || (int) $invoice->branch_id !== $branch->id
+                    || $invoice->currency !== $data['currency'])
+                && $invoice->creditApplications()->lockForUpdate()->first()) {
+                throw ValidationException::withMessages([
+                    'external_order_id' => 'The customer, branch, and currency are fixed once customer credit is applied.',
                 ]);
             }
             $paid = $invoice->exists ? $this->appliedOrderPayments($invoice) : '0.0000';
@@ -112,6 +126,7 @@ class IntegratedCustomerOrderService
                 [$accountCode, $accountName] = match ($allocation['purpose']) {
                     CustomerPaymentExcessAllocation::PURPOSE_DELIVERY_FEE => ['DELIVERY-FEES-PAYABLE', 'Delivery Fees Payable'],
                     CustomerPaymentExcessAllocation::PURPOSE_REFUNDABLE_OVERPAYMENT => ['CUSTOMER-REFUNDS-PAYABLE', 'Customer Refunds Payable'],
+                    CustomerPaymentExcessAllocation::PURPOSE_CUSTOMER_CREDIT => [CustomerCreditService::LIABILITY_CODE, 'Customer Credit Payable'],
                     default => ['CUSTOMER-FUNDS-PAYABLE', 'Other Customer Funds Payable'],
                 };
                 $liabilityAccount = ChartAccount::firstOrCreate(
@@ -141,6 +156,61 @@ class IntegratedCustomerOrderService
             ->where('legacy_id', $externalOrderId)->first();
 
         return $invoice ? $this->summary($invoice) : null;
+    }
+
+    public function availableCredit(string $source, int $externalCustomerId, Branch $branch, string $currency): string
+    {
+        $customer = $this->creditCustomer($source, $externalCustomerId)->first();
+        return $customer ? $this->credit->available($customer->id, $branch->id, $currency) : '0.0000';
+    }
+
+    public function applyCredit(array $data, Branch $branch, ?int $userId): array
+    {
+        return DB::transaction(function () use ($data, $branch, $userId) {
+            $customer = $this->creditCustomer($data['source'], $data['external_customer_id'])->lockForUpdate()->first();
+            if (! $customer) {
+                throw ValidationException::withMessages(['amount' => 'This customer has no credit at this branch.']);
+            }
+
+            $orderKey = [
+                'legacy_source' => $data['source'].'.shop_order_transaction',
+                'legacy_id' => $data['external_order_id'],
+            ];
+            $invoice = SalesInvoice::where($orderKey)->lockForUpdate()->first() ?? new SalesInvoice($orderKey);
+            if ($invoice->exists && ($invoice->branch_id !== $branch->id
+                || $invoice->customer_id !== $customer->id || $invoice->currency !== $data['currency'])) {
+                throw ValidationException::withMessages(['external_order_id' => 'The order does not match this customer, branch, and currency.']);
+            }
+            $previous = CustomerCreditApplication::where('idempotency_key', $data['idempotency_key'])->first();
+            if ($previous) {
+                if ($previous->sales_invoice_id !== $invoice->id || bccomp((string) $previous->amount, (string) $data['amount'], 4) !== 0) {
+                    throw ValidationException::withMessages(['idempotency_key' => 'This credit request was already used.']);
+                }
+
+                return $this->summary($invoice);
+            }
+
+            $applied = $invoice->exists ? $this->appliedOrderPayments($invoice) : '0.0000';
+            $remaining = bcsub((string) $data['order_total'], $applied, 4);
+            if (in_array($invoice->status, ['paid', 'refunded', 'cancelled']) || bccomp((string) $data['amount'], $remaining, 4) > 0) {
+                throw ValidationException::withMessages(['amount' => 'The credit exceeds the outstanding order balance.']);
+            }
+            $invoice->fill([
+                'branch_id' => $branch->id, 'customer_id' => $customer->id,
+                'number' => $invoice->number ?: ($data['order_number'] ?? $this->sourceCode('SO', $data['source'], $data['external_order_id'])),
+                'invoice_date' => $data['order_date'], 'currency' => $data['currency'],
+                'total_amount' => $data['order_total'],
+            ])->save();
+            $this->credit->apply($invoice, $data, $userId);
+            $this->customerRefunds->refreshInvoiceStatus($invoice);
+
+            return $this->summary($invoice->fresh());
+        }, 3);
+    }
+
+    private function creditCustomer(string $source, int $externalCustomerId)
+    {
+        return Counterparty::where('legacy_source', $source.'.customer')->where('legacy_id', $externalCustomerId);
     }
 
     public function findMany(string $source, array $externalOrderIds): array
@@ -485,7 +555,8 @@ class IntegratedCustomerOrderService
         $excessCollected = $invoice->payments->where('status', 'posted')->sum(
             fn ($payment) => $payment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount)
         );
-        $orderReceived = max(0, $received - $excessCollected);
+        $creditApplied = $invoice->creditApplications->sum('amount');
+        $orderReceived = max(0, $received - $excessCollected) + $creditApplied;
         $refunded = $invoice->refunds->where('status', 'posted')->sum(fn ($refund) => (float) $refund->amount);
         $netReceived = max(0, $orderReceived - $refunded);
         $netTotal = max(0, (float) $invoice->total_amount - $refunded);
@@ -548,6 +619,10 @@ class IntegratedCustomerOrderService
         return [
             'invoice' => $invoice,
             'data' => $invoice->payments->values(),
+            'customer_credit_entries' => $invoice->creditApplications->map(fn ($credit) => [
+                'id' => $credit->id, 'amount' => $credit->amount,
+                'payment_date' => $credit->journalEntry->entry_date->toDateString(),
+            ])->values(),
             'payment_entries' => $paymentEntries,
             'refunds' => $invoice->refunds->values(),
             'original_total' => number_format((float) $invoice->total_amount, 4, '.', ''),
@@ -556,7 +631,7 @@ class IntegratedCustomerOrderService
             'excess_allocated' => number_format($excessCollected, 4, '.', ''),
             'total_refunded' => number_format($refunded, 4, '.', ''),
             'net_total' => number_format($netTotal, 4, '.', ''),
-            'total_payment' => number_format(max(0, $received - $refunded), 4, '.', ''),
+            'total_payment' => number_format(max(0, $received - $refunded) + $creditApplied, 4, '.', ''),
             'balance' => number_format(max(0, $netTotal - $netReceived), 4, '.', ''),
         ];
     }
@@ -565,6 +640,7 @@ class IntegratedCustomerOrderService
     {
         return [
             'branch', 'customer',
+            'creditApplications.journalEntry',
             'payments' => fn ($query) => $query->with('lines.financialAccount.institution', 'lines.paymentMethod', 'refunds', 'excessAllocations.liabilityAccount')->latest('payment_date')->latest('id'),
             'refunds' => fn ($query) => $query->with('financialAccount.institution', 'paymentMethod', 'originalPayment')->latest('refund_date')->latest('id'),
         ];
@@ -572,7 +648,7 @@ class IntegratedCustomerOrderService
 
     private function appliedOrderPayments(SalesInvoice $invoice): string
     {
-        return $invoice->payments()
+        $cashApplied = $invoice->payments()
             ->where('status', 'posted')
             ->with('excessAllocations')
             ->get()
@@ -584,6 +660,8 @@ class IntegratedCustomerOrderService
 
                 return bcadd($total, bcsub((string) $payment->amount, $excess, 4), 4);
             }, '0.0000');
+
+        return bcadd($cashApplied, (string) $invoice->creditApplications()->sum('amount'), 4);
     }
 
     private function sourceCode(string $prefix, string $source, int $id): string

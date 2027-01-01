@@ -15,6 +15,8 @@ class CustomerPaymentExcessAllocation extends Model
 
     public const PURPOSE_OTHER = 'other';
 
+    public const PURPOSE_CUSTOMER_CREDIT = 'customer_credit';
+
     protected $fillable = [
         'payment_id', 'sales_invoice_id', 'liability_account_id', 'purpose',
         'provider_name', 'amount', 'currency', 'status', 'settled_amount', 'notes',

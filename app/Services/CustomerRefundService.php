@@ -243,6 +243,7 @@ class CustomerRefundService
             ->with('excessAllocations')
             ->get()
             ->sum(fn (Payment $payment) => (float) $payment->amount - $payment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount));
+        $received = bcadd($received, (string) $invoice->creditApplications()->sum('amount'), 4);
         $refunded = (string) $invoice->refunds()->where('status', 'posted')->sum('amount');
         $netSale = max(0, (float) $invoice->total_amount - (float) $refunded);
         $netReceived = max(0, (float) $received - (float) $refunded);

@@ -12,6 +12,7 @@ class PaymentPostingService
     public function __construct(
         private CreditCardCycleService $creditCardCycles,
         private CustomerRefundService $customerRefunds,
+        private CustomerCreditService $customerCredit,
     ) {}
 
     public function post(Payment $payment, ?int $userId, ?string $creditCardDueDate = null): Payment
@@ -103,6 +104,8 @@ class PaymentPostingService
             if ($payment->status !== 'posted') {
                 throw ValidationException::withMessages(['status' => 'Only posted payments can be voided.']);
             }
+
+            $this->customerCredit->assertFundingCanBeVoided($payment);
 
             if ($payment->refunds()->where('status', 'posted')->exists()) {
                 throw ValidationException::withMessages([
@@ -199,6 +202,9 @@ class PaymentPostingService
         $currentAmount = $payment->type === 'customer'
             ? (float) $payment->amount - $payment->excessAllocations->sum(fn ($allocation) => (float) $allocation->amount)
             : (float) $payment->amount;
+        if ($payment->type === 'customer') {
+            $paid += $document->creditApplications()->lockForUpdate()->get()->sum('amount');
+        }
         if (in_array($document->status, ['paid', 'refunded', 'cancelled']) || $currentAmount > (float) $total - (float) $paid) {
             throw ValidationException::withMessages(['amount' => 'The payment exceeds the current payable balance.']);
         }

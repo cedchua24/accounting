@@ -89,4 +89,39 @@ class IntegratedCustomerOrderController extends Controller
             $data['date_to'],
         ));
     }
+
+    public function availableCredit(Request $request, ExternalBranchResolver $branches)
+    {
+        $data = $request->validate([
+            'external_customer_id' => ['required', 'integer', 'min:1'],
+            'currency' => ['required', 'string', 'size:3'],
+        ]);
+        $integration = $branches->integrationFromHeaders($request);
+        abort_unless($integration, 422, 'The Accounting branch configuration is required.');
+
+        return response()->json(['available_credit' => $this->orders->availableCredit(
+            $integration->source_key, (int) $data['external_customer_id'], $integration->branch, strtoupper($data['currency']),
+        )]);
+    }
+
+    public function applyCredit(Request $request, ExternalBranchResolver $branches)
+    {
+        $data = $request->validate([
+            'external_customer_id' => ['required', 'integer', 'min:1'],
+            'external_order_id' => ['required', 'integer', 'min:1'],
+            'order_number' => ['nullable', 'string', 'max:50'],
+            'order_date' => ['required', 'date'],
+            'order_total' => ['required', 'numeric', 'decimal:0,4', 'gt:0'],
+            'payment_date' => ['required', 'date_format:Y-m-d'],
+            'amount' => ['required', 'numeric', 'decimal:0,4', 'gt:0'],
+            'currency' => ['required', 'string', 'size:3'],
+            'idempotency_key' => ['required', 'uuid'],
+        ]);
+        $integration = $branches->integrationFromHeaders($request);
+        abort_unless($integration, 422, 'The Accounting branch configuration is required.');
+        $data['source'] = $integration->source_key;
+        $data['currency'] = strtoupper($data['currency']);
+
+        return response()->json($this->orders->applyCredit($data, $integration->branch, $request->user()->id), 201);
+    }
 }

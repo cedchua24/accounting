@@ -37,4 +37,9 @@ class SalesInvoice extends Model
     {
         return $this->hasMany(CustomerPaymentExcessAllocation::class);
     }
+
+    public function creditApplications()
+    {
+        return $this->hasMany(CustomerCreditApplication::class);
+    }
 }

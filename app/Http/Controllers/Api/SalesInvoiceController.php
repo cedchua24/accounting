@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Requests\StoreSalesInvoiceRequest;
 use App\Models\SalesInvoice;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 class SalesInvoiceController extends Controller
 {
@@ -38,8 +39,12 @@ class SalesInvoiceController extends Controller
      */
     public function update(StoreSalesInvoiceRequest $request, SalesInvoice $salesInvoice)
     {
-        abort_if($salesInvoice->payments()->where('status', 'posted')->exists(), 409, 'An invoice with posted payments cannot be edited.');
-        $salesInvoice->update($request->validated());
+        DB::transaction(function () use ($request, $salesInvoice) {
+            $invoice = SalesInvoice::lockForUpdate()->findOrFail($salesInvoice->id);
+            abort_if($invoice->payments()->where('status', 'posted')->exists() || $invoice->creditApplications()->exists(),
+                409, 'An invoice with posted payments or applied credit cannot be edited.');
+            $invoice->update($request->validated());
+        });
 
         return $salesInvoice->fresh(['branch', 'customer']);
     }
@@ -49,8 +54,12 @@ class SalesInvoiceController extends Controller
      */
     public function destroy(SalesInvoice $salesInvoice)
     {
-        abort_if($salesInvoice->payments()->exists(), 409, 'An invoice with payments cannot be deleted.');
-        $salesInvoice->delete();
+        DB::transaction(function () use ($salesInvoice) {
+            $invoice = SalesInvoice::lockForUpdate()->findOrFail($salesInvoice->id);
+            abort_if($invoice->payments()->exists() || $invoice->creditApplications()->exists(),
+                409, 'An invoice with payments or applied credit cannot be deleted.');
+            $invoice->delete();
+        });
 
         return response()->noContent();
     }
